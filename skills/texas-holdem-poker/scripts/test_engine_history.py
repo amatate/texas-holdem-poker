@@ -789,6 +789,40 @@ class TestEngineHardening(unittest.TestCase):
         self.assertEqual(engine.state["round"], "finished")
         engine.validate_invariants()
 
+    def test_auto_runout_that_ends_tournament_is_finalized_before_return(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=2, dealer_button=0)
+        engine.state.update(
+            round="finished",
+            current_player=-1,
+            current_round_highest_bet=10,
+            initial_total_chips=6000,
+        )
+        engine.player_by_name("You").update(
+            chips=5995, current_bet=0, total_bet_in_hand=0,
+            folded=False, all_in=False, eliminated=False,
+        )
+        engine.player_by_name("Alice").update(
+            chips=5, current_bet=0, total_bet_in_hand=0,
+            folded=False, all_in=False, eliminated=False,
+        )
+
+        engine.start_next_hand()
+
+        self.assertEqual(engine.state["round"], "finished")
+        self.assertTrue(engine.state["tournament_finished"])
+        self.assertEqual(engine.state["tournament_winner"], "You")
+        self.assertEqual(
+            [event["type"] for event in engine.state["event_log"][-2:]],
+            ["elimination", "tournament_finished"],
+        )
+        self.assertEqual(engine.state["hand_summaries"][-1]["hand_count"], 2)
+        self.assertEqual(
+            engine.state["hand_summaries"][-1]["events"][-2:],
+            engine.state["event_log"][-2:],
+        )
+        engine.validate_invariants()
+
     def test_invalid_action_is_atomic_and_returns_retryable_legal_actions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -1010,6 +1044,36 @@ class TestEngineHardening(unittest.TestCase):
             first_lifecycle,
         )
         self.assertEqual(engine.state["hand_summaries"], first_summary)
+
+    def test_elimination_event_is_not_repeated_in_later_hands(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=48)
+        engine.state.update(
+            round="finished",
+            current_player=-1,
+            finish_reason="all_others_folded",
+            pot=0,
+            current_round_highest_bet=0,
+        )
+        for player in engine.state["players"]:
+            player.update(
+                chips={"You": 1500, "Alice": 0, "Bob": 1500}[player["name"]],
+                current_bet=0,
+                total_bet_in_hand=0,
+                folded=False,
+                all_in=False,
+                eliminated=False,
+            )
+
+        engine.start_next_hand()
+        finish_hand_by_folding(engine)
+        engine.start_next_hand()
+
+        alice_eliminations = [
+            event for event in engine.state["event_log"]
+            if event["type"] == "elimination" and event["player"] == "Alice"
+        ]
+        self.assertEqual(len(alice_eliminations), 1)
 
     def test_terminal_showdown_snapshot_is_immutable(self):
         with tempfile.TemporaryDirectory() as directory:

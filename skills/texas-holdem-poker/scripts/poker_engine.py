@@ -819,7 +819,12 @@ class PokerEngine:
 
         for player in self.state["players"]:
             player["eliminated"] = player["chips"] <= 0
-            if player["eliminated"]:
+            elimination_recorded = any(
+                event.get("type") == "elimination"
+                and event.get("player") == player["name"]
+                for event in self.state.get("event_log", [])
+            )
+            if player["eliminated"] and not elimination_recorded:
                 self._append_lifecycle_event_once(
                     "elimination", player=player["name"]
                 )
@@ -939,6 +944,10 @@ class PokerEngine:
             
         # Check if pre-flop betting is already settled (e.g. if everyone is all-in)
         self.check_betting_round_settled()
+        if self.state.get("round") in ("finished", "showdown"):
+            self._record_completed_hand_lifecycle()
+            if self.state.get("tournament_finished"):
+                self.archive_hand_summary()
 
     def live_player_indices(self):
         return [
