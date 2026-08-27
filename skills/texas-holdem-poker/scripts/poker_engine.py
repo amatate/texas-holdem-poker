@@ -298,6 +298,16 @@ class PokerEngine:
             seen.add(name)
 
     @staticmethod
+    def _validate_state_shape(state):
+        if type(state) is not dict:
+            raise InvalidStateError("state must be a JSON object")
+        players = state.get("players", [])
+        if type(players) is not list:
+            raise InvalidStateError("players must be a list")
+        if any(type(player) is not dict for player in players):
+            raise InvalidStateError("each player must be an object")
+
+    @staticmethod
     def _validate_cards(state):
         deck = state.get("deck", [])
         community_cards = state.get("community_cards", [])
@@ -333,6 +343,7 @@ class PokerEngine:
             raise InvalidStateError("deck and dealt cards overlap")
 
     def migrate_state(self, state):
+        self._validate_state_shape(state)
         if state.get("schema_version", 1) > SCHEMA_VERSION:
             raise InvalidStateError("state schema is newer than this engine")
 
@@ -495,6 +506,7 @@ class PokerEngine:
 
     def validate_invariants(self, state=None, previous_state=None):
         state = self.state if state is None else state
+        self._validate_state_shape(state)
         players = state.get("players", [])
         self._validate_player_names([player.get("name") for player in players])
         self._validate_cards(state)

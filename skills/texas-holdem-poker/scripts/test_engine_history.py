@@ -892,6 +892,25 @@ class TestEngineHardening(unittest.TestCase):
         self.assertIsNone(result["legal_actions"])
         self.assertEqual(legal_action_calls, 0)
 
+    def test_structurally_corrupt_state_is_nonretryable_state_error(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=49)
+        engine.state["players"] = "not-a-player-list"
+        legal_action_calls = 0
+
+        def count_legal_actions(_player_name):
+            nonlocal legal_action_calls
+            legal_action_calls += 1
+            return {}
+
+        engine.legal_actions = count_legal_actions
+        result = engine.try_action("You", "call")
+
+        self.assertEqual(result["error"]["code"], "INVALID_STATE")
+        self.assertFalse(result["retryable"])
+        self.assertIsNone(result["legal_actions"])
+        self.assertEqual(legal_action_calls, 0)
+
     def test_persistence_error_is_nonretryable_without_error_path_legal_lookup(self):
         engine = PokerEngine()
         engine.init_game(["You", "Alice", "Bob"], rng_seed=46)

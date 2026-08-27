@@ -457,6 +457,19 @@ class TestCliHardening(unittest.TestCase):
         self.assertFalse(payload["retryable"])
         self.assertIsNone(payload["legal_actions"])
 
+    def test_nonobject_saved_state_is_a_nonretryable_state_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text("[]", encoding="utf-8")
+
+            result = self.run_cli(state_path, "show")
+
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["code"], "INVALID_STATE")
+        self.assertFalse(payload["retryable"])
+        self.assertIsNone(payload["legal_actions"])
+
     def test_invalid_action_cli_returns_structured_private_safe_error(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
