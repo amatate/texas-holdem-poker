@@ -5,6 +5,16 @@ import random
 import sys
 from collections import Counter
 from itertools import combinations
+from pathlib import Path
+from uuid import uuid4
+
+
+SCHEMA_VERSION = 2
+DEFAULT_SESSION_PREFERENCES = {
+    "auto_next_hand": True,
+    "continue_after_fold": True,
+    "show_stacks_after_hand": True,
+}
 
 # Card representation: Rank (2-A), Suit (s, h, d, c)
 RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
@@ -134,18 +144,36 @@ def get_hand_rank_name(rank_code):
 class PokerEngine:
     STATE_FILE = "game_state.json"
 
-    def __init__(self):
+    def __init__(self, state_file=None):
+        self.state_file = Path(state_file or os.environ.get("POKER_STATE_FILE") or self.STATE_FILE)
         self.state = {}
+        self._rng = random.Random()
+
+    def migrate_state(self, state):
+        if state.get("schema_version", 1) > SCHEMA_VERSION:
+            raise ValueError("state schema is newer than this engine")
+        state.setdefault("game_id", str(uuid4()))
+        state.setdefault("rng_seed", 0)
+        state.setdefault("event_log", [])
+        state.setdefault("hand_summaries", [])
+        state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
+        state["initial_total_chips"] = state.get(
+            "initial_total_chips",
+            sum(p.get("chips", 0) + p.get("current_bet", 0) for p in state.get("players", []))
+            + state.get("pot", 0),
+        )
+        state["schema_version"] = SCHEMA_VERSION
+        return state
 
     def load_state(self):
-        if os.path.exists(self.STATE_FILE):
-            with open(self.STATE_FILE, "r") as f:
-                self.state = json.load(f)
+        if self.state_file.exists():
+            with self.state_file.open("r") as f:
+                self.state = self.migrate_state(json.load(f))
         else:
             self.state = {}
 
     def save_state(self):
-        with open(self.STATE_FILE, "w") as f:
+        with self.state_file.open("w") as f:
             json.dump(self.state, f, indent=2)
 
     def print_state_json(self):
@@ -233,7 +261,9 @@ class PokerEngine:
             return players[curr_idx]["name"]
         return None
 
-    def init_game(self, player_names, start_chips=1000):
+    def init_game(self, player_names, start_chips=1000, rng_seed=None):
+        rng = random.Random(rng_seed)
+        self._rng = rng
         players = []
         for name in player_names:
             players.append({
@@ -250,8 +280,15 @@ class PokerEngine:
             })
         
         self.state = {
+            "schema_version": SCHEMA_VERSION,
+            "game_id": str(uuid4()),
+            "rng_seed": rng_seed,
+            "initial_total_chips": start_chips * len(players),
+            "event_log": [],
+            "hand_summaries": [],
+            "session_preferences": dict(DEFAULT_SESSION_PREFERENCES),
             "hand_count": 0,
-            "dealer_button": random.randint(0, len(players) - 1),
+            "dealer_button": rng.randint(0, len(players) - 1),
             "players": players,
             "deck": [],
             "community_cards": [],
@@ -304,7 +341,7 @@ class PokerEngine:
         
         # Prepare deck
         deck = [f"{r}{s}" for r in RANKS for s in SUITS]
-        random.shuffle(deck)
+        self._rng.shuffle(deck)
         self.state["deck"] = deck
         
         # Deal hole cards
