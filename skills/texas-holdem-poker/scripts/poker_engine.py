@@ -11,6 +11,8 @@ from itertools import combinations
 from pathlib import Path
 from uuid import uuid4
 
+from npc_profiles import generate_profiles
+
 
 SCHEMA_VERSION = 2
 DEFAULT_SESSION_PREFERENCES = {
@@ -382,6 +384,20 @@ class PokerEngine:
         state.setdefault("tournament_finished", False)
         state.setdefault("tournament_winner", None)
         state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
+        npc_names = [
+            player.get("name") for player in state.get("players", [])
+            if player.get("name") != "You"
+        ]
+        generated_profiles = generate_profiles(npc_names, state["rng_seed"])
+        for player in state.get("players", []):
+            if player.get("name") == "You":
+                player.pop("profile", None)
+                player.pop("memory", None)
+                player.pop("decision_traces", None)
+                continue
+            player.setdefault("profile", generated_profiles[player["name"]].to_dict())
+            player.setdefault("memory", {})
+            player.setdefault("decision_traces", [])
         if (
             "showdown_snapshot" not in state
             and state.get("finish_reason") == "showdown"
@@ -741,13 +757,16 @@ class PokerEngine:
         )
         self._require_integer(actual_seed, "rng_seed")
         initial_rng = random.Random(actual_seed)
+        npc_profiles = generate_profiles(
+            [name for name in player_names if name != "You"], actual_seed
+        )
         if dealer_button is not None:
             self._require_integer(dealer_button, "dealer_button")
             if not 0 <= dealer_button < len(player_names):
                 raise InvalidStateError("dealer_button must name a player seat")
         players = []
         for name in player_names:
-            players.append({
+            player = {
                 "name": name,
                 "chips": start_chips,
                 "hole_cards": [],
@@ -759,7 +778,14 @@ class PokerEngine:
                 "last_action": "",
                 "has_acted": False,
                 "last_action_bet": None,
-            })
+            }
+            if name != "You":
+                player.update(
+                    profile=npc_profiles[name].to_dict(),
+                    memory={},
+                    decision_traces=[],
+                )
+            players.append(player)
         
         self.state = {
             "schema_version": SCHEMA_VERSION,
