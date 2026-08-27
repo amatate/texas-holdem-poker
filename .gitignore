@@ -6,6 +6,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Local implementation worktrees
+.worktrees/
+
 # OS files
 .DS_Store
 Thumbs.db
