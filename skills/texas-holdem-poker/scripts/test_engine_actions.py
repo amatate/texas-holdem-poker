@@ -129,7 +129,50 @@ class TestLegalActions(unittest.TestCase):
         self.assertEqual(self.engine.state["current_round_highest_bet"], 100)
         self.assertEqual(self.engine.state["event_log"], [])
 
-    def test_last_live_player_wins_folded_players_higher_side_tier(self):
+    def test_sole_matched_actor_auto_runs_out_before_ownerless_fold(self):
+        self.engine.state.update(
+            round="preflop",
+            pot=0,
+            dealer_button=0,
+            current_player=0,
+            current_round_highest_bet=10,
+            last_raise_increment=10,
+        )
+        starting_state = {
+            "You": (1920, 0),
+            "Alice": (70, 10),
+            "Bob": (990, 10),
+        }
+        for player in self.engine.state["players"]:
+            chips, current_bet = starting_state[player["name"]]
+            player.update(
+                chips=chips,
+                current_bet=current_bet,
+                total_bet_in_hand=current_bet,
+                folded=False,
+                all_in=False,
+                eliminated=False,
+                has_acted=False,
+            )
+
+        self.engine.process_action("You", "raise", 100)
+        self.engine.process_action("Alice", "all_in")
+        self.engine.process_action("Bob", "call")
+        self.assertEqual(self.engine.state["round"], "flop")
+        self.assertEqual(self.engine.get_current_player_name(), "Bob")
+
+        self.engine.process_action("Bob", "fold")
+
+        self.assertEqual(self.engine.state["round"], "finished")
+        self.assertEqual(self.engine.state["finish_reason"], "showdown")
+        self.assertIsNone(self.engine.get_current_player_name())
+        for side_pot in self.engine.state["side_pots"]:
+            self.assertTrue(side_pot["eligible"])
+            self.assertTrue(
+                set(side_pot["winners"]).issubset(side_pot["contributors"])
+            )
+
+    def test_injected_ownerless_side_tier_is_rejected(self):
         self.engine.state.update(
             round="flop",
             pot=280,
@@ -151,13 +194,8 @@ class TestLegalActions(unittest.TestCase):
                 has_acted=False,
             )
 
-        self.engine.process_action("You", "fold")
-
-        self.assertEqual(self.engine.state["finish_reason"], "all_others_folded")
-        self.assertEqual(
-            self.engine.state["gross_payouts"],
-            {"You": 0, "Alice": 280, "Bob": 0},
-        )
+        with self.assertRaisesRegex(ValueError, "no eligible player"):
+            self.engine.process_action("You", "fold")
 
 
 class TestOrderAndStreetProgression(unittest.TestCase):
@@ -292,9 +330,9 @@ class TestCliHardening(unittest.TestCase):
             text=True,
         )
 
-    def test_init_seed_smoke_returns_private_safe_schema_v2_view(self):
-        with tempfile.TemporaryDirectory() as directory:
-            state_path = Path(directory) / "state.json"
+    def test_init_overwrites_existing_empty_tempfile_with_private_safe_view(self):
+        with tempfile.NamedTemporaryFile() as state_file:
+            state_path = Path(state_file.name)
 
             result = self.run_cli(
                 state_path,
@@ -302,9 +340,9 @@ class TestCliHardening(unittest.TestCase):
                 "--players", "You,Alice,Bob",
                 "--seed", "41",
             )
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             raw_state = json.loads(state_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         payload = json.loads(result.stdout)
         rendered = json.dumps(payload)
         self.assertEqual(payload["public"]["schema_version"], 2)
@@ -316,6 +354,22 @@ class TestCliHardening(unittest.TestCase):
             if player["name"] == "Alice"
         )
         self.assertNotIn("hole_cards", alice)
+
+    def test_corrupt_state_for_non_init_returns_error_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text("{corrupt", encoding="utf-8")
+            before_file = state_path.read_bytes()
+
+            result = self.run_cli(state_path, "show")
+
+            self.assertEqual(state_path.read_bytes(), before_file)
+
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["error"]["code"], "COMMAND_ERROR")
+        self.assertIsNone(payload["legal_actions"])
 
     def test_invalid_action_cli_returns_structured_private_safe_error(self):
         with tempfile.TemporaryDirectory() as directory:

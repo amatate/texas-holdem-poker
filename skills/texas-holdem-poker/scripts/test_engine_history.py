@@ -491,6 +491,30 @@ class TestPotAccounting(unittest.TestCase):
 
 
 class TestEngineHardening(unittest.TestCase):
+    def test_short_blind_next_hand_can_auto_finish_across_hand_boundary(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=39, dealer_button=0)
+        engine.state.update(
+            round="finished",
+            current_player=-1,
+            current_round_highest_bet=10,
+            initial_total_chips=6000,
+        )
+        engine.player_by_name("You").update(
+            chips=5995, current_bet=0, total_bet_in_hand=0,
+            folded=False, all_in=False, eliminated=False,
+        )
+        engine.player_by_name("Alice").update(
+            chips=5, current_bet=0, total_bet_in_hand=0,
+            folded=False, all_in=False, eliminated=False,
+        )
+
+        engine.start_next_hand()
+
+        self.assertEqual(engine.state["hand_count"], 2)
+        self.assertEqual(engine.state["round"], "finished")
+        engine.validate_invariants()
+
     def test_invalid_action_is_atomic_and_returns_retryable_legal_actions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -591,6 +615,13 @@ class TestEngineHardening(unittest.TestCase):
         self.assertEqual(
             {field: engine.state[field] for field in retained_fields},
             final_hand,
+        )
+        eliminated = {
+            player["name"]: player["eliminated"]
+            for player in engine.state["players"]
+        }
+        self.assertEqual(
+            eliminated, {"You": False, "Alice": True, "Bob": True}
         )
         summary = engine.state["hand_summaries"][-1]
         self.assertEqual(summary["showdown_results"], final_hand["showdown_results"])

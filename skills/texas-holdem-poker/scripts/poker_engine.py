@@ -390,7 +390,11 @@ class PokerEngine:
         if len(dealt_cards) != len(set(dealt_cards)):
             raise ValueError("duplicate card in dealt cards")
 
-        if previous_state is not None and state.get("round") == previous_state.get("round"):
+        if (
+            previous_state is not None
+            and state.get("hand_count") == previous_state.get("hand_count")
+            and state.get("round") == previous_state.get("round")
+        ):
             if state.get("current_round_highest_bet", 0) < previous_state.get(
                 "current_round_highest_bet", 0
             ):
@@ -571,6 +575,8 @@ class PokerEngine:
         self.archive_hand_summary()
         players_with_chips = [player for player in players if player["chips"] > 0]
         if self.state.get("tournament_finished") or len(players_with_chips) <= 1:
+            for player in players:
+                player["eliminated"] = player["chips"] <= 0
             self.state["tournament_finished"] = True
             self.state["round"] = "finished"
             self.state["current_player"] = -1
@@ -914,6 +920,8 @@ class PokerEngine:
         if not actors:
             return True
         highest_bet = self.state["current_round_highest_bet"]
+        if len(actors) == 1:
+            return actors[0]["current_bet"] == highest_bet
         return all(
             player["has_acted"] and player["current_bet"] == highest_bet
             for player in actors
@@ -1094,12 +1102,6 @@ class PokerEngine:
 
         uncalled_returns, contested = self._remove_uncalled_excess(invested)
         side_pots = self.build_side_pots(contested, eligible_names)
-        if finish_reason == "all_others_folded":
-            for side_pot in side_pots:
-                if not side_pot["eligible"]:
-                    # A player may remain live below a tier created by players
-                    # who later folded. The last live hand wins that dead tier.
-                    side_pot["eligible"] = list(eligible_names)
         self._allocate_side_pots(side_pots, player_scores=player_scores)
 
         gross_payouts = {player["name"]: 0 for player in players}
@@ -1226,7 +1228,8 @@ def main():
     player = None
 
     try:
-        engine.load_state()
+        if cmd != "init":
+            engine.load_state()
         if cmd is None:
             raise ValueError(
                 "Usage: poker_engine.py [init | action | next_hand | show] ..."
