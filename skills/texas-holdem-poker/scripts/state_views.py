@@ -23,6 +23,8 @@ PUBLIC_STATE_FIELDS = (
     "small_blind_index",
     "big_blind_index",
     "last_action_desc",
+    "tournament_finished",
+    "tournament_winner",
 )
 
 PUBLIC_SETTLEMENT_FIELDS = (
@@ -87,16 +89,14 @@ def _guarded_showdown_results(state):
     ):
         return []
 
-    participants = {
-        player.get("name")
-        for player in state.get("players", [])
-        if not player.get("folded", False) and not player.get("eliminated", False)
+    known_players = {
+        player.get("name") for player in state.get("players", [])
     }
     results = []
     projected_names = set()
-    for row in state.get("showdown_results", []):
+    for row in state.get("showdown_snapshot", []):
         name = row.get("name")
-        if name not in participants or name in projected_names:
+        if name not in known_players or name in projected_names:
             continue
         results.append(_project_fields(row, PUBLIC_SHOWDOWN_FIELDS))
         projected_names.add(name)

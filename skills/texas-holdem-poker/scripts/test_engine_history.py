@@ -69,6 +69,20 @@ def configure_finished_tournament(engine):
     return end_stacks
 
 
+def configure_terminal_showdown(engine):
+    configure_showdown_state(
+        engine,
+        contributions={"You": 1000, "Alice": 1000, "Bob": 1000},
+        hole_cards={
+            "You": ["As", "Ks"],
+            "Alice": ["Qc", "Qh"],
+            "Bob": ["2c", "2d"],
+        },
+        community_cards=["Qs", "Js", "10s", "3c", "4d"],
+    )
+    engine.execute_showdown()
+
+
 def run_legal_random_walk(engine, seed, accepted_action_target):
     action_rng = random.Random(seed)
     player_names = [player["name"] for player in engine.state["players"]]
@@ -303,6 +317,35 @@ class TestPersistenceAndHistory(unittest.TestCase):
         summary = engine.state["hand_summaries"][-1]
         self.assertEqual(summary["hand_count"], 1)
         self.assertEqual(summary["start_stacks"], starting_stacks)
+
+    def test_hand_summary_archives_filtered_deep_copied_events_and_actions(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=61)
+        finish_hand_by_folding(engine)
+        historical = copy.deepcopy(engine.state["event_log"][0])
+        historical.update(event_id=1, hand_count=0)
+        for event in engine.state["event_log"]:
+            event["event_id"] += 1
+        engine.state["event_log"].insert(0, historical)
+        expected_events = copy.deepcopy([
+            event for event in engine.state["event_log"]
+            if event["hand_count"] == engine.state["hand_count"]
+        ])
+
+        engine.start_next_hand()
+
+        summary = engine.state["hand_summaries"][-1]
+        self.assertEqual(summary.get("events"), expected_events)
+        self.assertEqual(
+            summary.get("actions"),
+            [event for event in expected_events if event["type"] == "action"],
+        )
+        self.assertTrue(all(
+            event["hand_count"] == summary["hand_count"]
+            for event in summary["events"]
+        ))
+        engine.state["event_log"][1]["action"] = "tampered"
+        self.assertEqual(summary["events"], expected_events)
 
     def test_saved_transition_rejects_rewritten_event_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -724,6 +767,60 @@ class TestEngineHardening(unittest.TestCase):
         summary = engine.state["hand_summaries"][-1]
         self.assertEqual(summary["showdown_results"], final_hand["showdown_results"])
         self.assertEqual(summary["final_stacks"], end_stacks)
+
+    def test_terminal_lifecycle_events_are_archived_once(self):
+        engine = PokerEngine()
+        configure_terminal_showdown(engine)
+
+        engine.start_next_hand()
+
+        lifecycle = [
+            event for event in engine.state["event_log"]
+            if event["type"] in ("elimination", "tournament_finished")
+        ]
+        self.assertEqual(
+            [(event["type"], event.get("player"), event.get("winner"))
+             for event in lifecycle],
+            [
+                ("elimination", "Alice", None),
+                ("elimination", "Bob", None),
+                ("tournament_finished", None, "You"),
+            ],
+        )
+        self.assertEqual(
+            engine.state["hand_summaries"][-1]["events"][-3:], lifecycle
+        )
+        first_lifecycle = copy.deepcopy(lifecycle)
+        first_summary = copy.deepcopy(engine.state["hand_summaries"])
+
+        engine.start_next_hand()
+
+        self.assertEqual(
+            [event for event in engine.state["event_log"]
+             if event["type"] in ("elimination", "tournament_finished")],
+            first_lifecycle,
+        )
+        self.assertEqual(engine.state["hand_summaries"], first_summary)
+
+    def test_terminal_showdown_snapshot_is_immutable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=path)
+            configure_terminal_showdown(engine)
+            engine.start_next_hand()
+            before_state = copy.deepcopy(engine.state)
+            before_file = path.read_bytes()
+            self.assertIsNotNone(engine.state.get("showdown_snapshot"))
+
+            with self.assertRaisesRegex(ValueError, "showdown snapshot is immutable"):
+                engine.apply_and_save(
+                    lambda state: state["showdown_snapshot"][0].update(
+                        hole_cards=["2s", "3s"]
+                    )
+                )
+
+            self.assertEqual(engine.state, before_state)
+            self.assertEqual(path.read_bytes(), before_file)
 
     def test_seeded_random_walk_accepts_five_thousand_legal_actions(self):
         with tempfile.TemporaryDirectory() as directory:

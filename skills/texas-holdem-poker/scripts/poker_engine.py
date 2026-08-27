@@ -299,7 +299,23 @@ class PokerEngine:
         state.setdefault("hand_start_stacks", {})
         state.setdefault("raise_closed_for", [])
         state.setdefault("tournament_finished", False)
+        state.setdefault("tournament_winner", None)
         state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
+        if (
+            "showdown_snapshot" not in state
+            and state.get("finish_reason") == "showdown"
+            and state.get("round") in ("finished", "showdown")
+            and state.get("current_player", -1) == -1
+            and "showdown_results" in state
+        ):
+            state["showdown_snapshot"] = copy.deepcopy(state["showdown_results"])
+        if state.get("tournament_finished") and state.get("tournament_winner") is None:
+            survivors = [
+                player["name"] for player in state.get("players", [])
+                if player.get("chips", 0) > 0
+            ]
+            if len(survivors) == 1:
+                state["tournament_winner"] = survivors[0]
         state["initial_total_chips"] = state.get(
             "initial_total_chips",
             sum(p.get("chips", 0) + p.get("current_bet", 0) for p in state.get("players", []))
@@ -443,6 +459,13 @@ class PokerEngine:
                 raise ValueError("event log prefix is immutable")
             if state.get("rng_counter", 0) < previous_state.get("rng_counter", 0):
                 raise ValueError("rng_counter cannot decrease")
+            if (
+                "showdown_snapshot" in previous_state
+                and state.get("hand_count") == previous_state.get("hand_count")
+                and state.get("showdown_snapshot")
+                != previous_state["showdown_snapshot"]
+            ):
+                raise ValueError("showdown snapshot is immutable")
 
         current_player = state.get("current_player", -1)
         if state.get("round") in ("finished", "showdown"):
@@ -481,12 +504,28 @@ class PokerEngine:
         summaries = state.setdefault("hand_summaries", [])
         if summaries and summaries[-1].get("hand_count") == hand_count:
             return
+        hand_events = []
+        for event in state.get("event_log", []):
+            if event.get("hand_count") != hand_count:
+                continue
+            event_type = event.get("type")
+            allowed_fields = (
+                {"event_id", "type", "hand_count"}
+                | PUBLIC_EVENT_FIELDS.get(event_type, set())
+            )
+            hand_events.append({
+                key: copy.deepcopy(value)
+                for key, value in event.items()
+                if key in allowed_fields
+            })
         summaries.append({
             "hand_count": hand_count,
             "start_stacks": copy.deepcopy(state.get("hand_start_stacks", {})),
             "final_stacks": {player["name"]: player["chips"] for player in state["players"]},
             "community_cards": list(state.get("community_cards", [])),
-            "showdown_results": copy.deepcopy(state.get("showdown_results", [])),
+            "showdown_results": copy.deepcopy(
+                state.get("showdown_snapshot", state.get("showdown_results", []))
+            ),
             "gross_payouts": copy.deepcopy(state.get("gross_payouts", {})),
             "invested": copy.deepcopy(state.get("invested", {})),
             "uncalled_returns": copy.deepcopy(state.get("uncalled_returns", {})),
@@ -495,6 +534,10 @@ class PokerEngine:
             "winners": copy.deepcopy(state.get("winners", [])),
             "finish_reason": copy.deepcopy(state.get("finish_reason")),
             "last_action_desc": state.get("last_action_desc", ""),
+            "events": hand_events,
+            "actions": copy.deepcopy([
+                event for event in hand_events if event.get("type") == "action"
+            ]),
         })
 
     def print_state_json(self, viewer="You", debug=False):
@@ -608,6 +651,7 @@ class PokerEngine:
             "current_player": -1,
             "round": "finished", # Will transition to preflop on next_hand
             "tournament_finished": False,
+            "tournament_winner": None,
             "last_action_desc": "Game initialized."
         }
         self.start_next_hand()
@@ -615,22 +659,79 @@ class PokerEngine:
     def start_next_hand(self):
         return self.apply_and_save(lambda _state: self._start_next_hand())
 
+    def _append_lifecycle_event_once(self, event_type, **fields):
+        hand_count = self.state.get("hand_count", 0)
+        existing = [
+            event for event in self.state.get("event_log", [])
+            if event.get("type") == event_type
+            and event.get("hand_count") == hand_count
+        ]
+        matching = [
+            event for event in existing
+            if all(event.get(key) == value for key, value in fields.items())
+        ]
+        if matching:
+            if len(matching) != 1:
+                raise ValueError(f"duplicate {event_type} lifecycle event")
+            return matching[0]
+        if event_type == "tournament_finished" and existing:
+            raise ValueError(f"conflicting {event_type} lifecycle event")
+        return self.append_event(event_type, **fields)
+
+    def _record_completed_hand_lifecycle(self):
+        if (
+            self.state.get("hand_count", 0) <= 0
+            or self.state.get("round") not in ("finished", "showdown")
+        ):
+            return
+
+        if (
+            self.state.get("finish_reason") == "showdown"
+            and "showdown_snapshot" not in self.state
+        ):
+            self.state["showdown_snapshot"] = copy.deepcopy(
+                self.state.get("showdown_results", [])
+            )
+
+        for player in self.state["players"]:
+            player["eliminated"] = player["chips"] <= 0
+            if player["eliminated"]:
+                self._append_lifecycle_event_once(
+                    "elimination", player=player["name"]
+                )
+
+        survivors = [
+            player["name"] for player in self.state["players"]
+            if player["chips"] > 0
+        ]
+        self.state["tournament_finished"] = len(survivors) <= 1
+        self.state["tournament_winner"] = (
+            survivors[0] if len(survivors) == 1 else None
+        )
+        if self.state["tournament_finished"]:
+            self._append_lifecycle_event_once(
+                "tournament_finished", winner=self.state["tournament_winner"]
+            )
+            winner = self.state["tournament_winner"] or "No one"
+            self.state["last_action_desc"] = (
+                f"Game Over! {winner} wins the tournament!"
+            )
+
     def _start_next_hand(self):
         players = self.state["players"]
+        self._record_completed_hand_lifecycle()
         self.archive_hand_summary()
-        players_with_chips = [player for player in players if player["chips"] > 0]
-        if self.state.get("tournament_finished") or len(players_with_chips) <= 1:
-            for player in players:
-                player["eliminated"] = player["chips"] <= 0
-            self.state["tournament_finished"] = True
+        if self.state.get("tournament_finished"):
             self.state["round"] = "finished"
             self.state["current_player"] = -1
             return
 
         self.state["tournament_finished"] = False
+        self.state["tournament_winner"] = None
         for settlement_field in (
-            "showdown_results", "finish_reason", "gross_payouts", "invested",
-            "uncalled_returns", "net_results", "side_pots", "winners",
+            "showdown_results", "showdown_snapshot", "finish_reason",
+            "gross_payouts", "invested", "uncalled_returns", "net_results",
+            "side_pots", "winners",
         ):
             self.state.pop(settlement_field, None)
         
@@ -1265,7 +1366,7 @@ class PokerEngine:
             deferred_events=deferred_events,
         )
 
-        self.state["showdown_results"] = [
+        showdown_snapshot = [
             {
                 "name": player["name"],
                 "hole_cards": list(player["hole_cards"]),
@@ -1275,6 +1376,8 @@ class PokerEngine:
             }
             for player in active_players
         ]
+        self.state["showdown_snapshot"] = copy.deepcopy(showdown_snapshot)
+        self.state["showdown_results"] = copy.deepcopy(showdown_snapshot)
         self.state["last_action_desc"] = (
             f"Showdown completed. Winners: {', '.join(result['winners'])}."
         )
