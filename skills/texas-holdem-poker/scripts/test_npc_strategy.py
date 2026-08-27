@@ -522,6 +522,59 @@ class TestEngineNPCStrategy(unittest.TestCase):
         self.assertEqual(traces[0]["draw"], decision.private_trace["draw"])
         self.assertEqual(public_action["action"], "all_in_raise")
 
+    def test_capped_size_trace_replays_sampled_raise_and_keeps_public_all_in_trusted(self):
+        class ExactDraw:
+            def __init__(self, value):
+                self.value = value
+
+            def random(self):
+                return self.value
+
+        alice = self.engine.player_by_name("Alice")
+        bob = self.engine.player_by_name("Bob")
+        alice["chips"] = 50
+        bob["chips"] += 950
+        profile = replace(
+            NPCProfile.from_dict(alice["profile"]),
+            size_preference=(0.0, 0.0, 1.0),
+        )
+        alice["profile"] = profile.to_dict()
+        observation = npc_observation(
+            self.engine.state, "Alice", self.engine.legal_actions("Alice")
+        )
+        decision = choose_action(observation, profile, {}, random.Random(2))
+        action_trace = decision.private_trace
+        sizing = action_trace["sizing"]
+
+        replayed_action, replayed_draw = sample_weighted(
+            action_trace["weights"], ExactDraw(action_trace["draw"])
+        )
+        replayed_bucket, replayed_size_draw = sample_weighted(
+            {5.0: 1.0}, ExactDraw(sizing["draw"])
+        )
+
+        self.assertEqual((replayed_action, replayed_draw), ("raise", action_trace["draw"]))
+        self.assertEqual(action_trace["sampled_action"], "raise")
+        self.assertEqual((replayed_bucket, replayed_size_draw), (5.0, sizing["draw"]))
+        self.assertEqual((sizing["unclamped_target"], sizing["final_target"]), (60, 50))
+        self.assertEqual(sizing["conversion"], "clamped_to_all_in")
+        self.assertEqual((decision.action, decision.amount), ("all_in", None))
+        self.assertEqual(action_trace["final_decision_action"], "all_in")
+
+        result = self.engine.try_npc_action(
+            "Alice", decision, self.engine.state["strategy_rng_counter"]
+        )
+        self.assertTrue(result["ok"])
+        public_action = next(
+            event for event in self.engine.state["event_log"]
+            if event["type"] == "action" and event["player"] == "Alice"
+        )
+        stored_trace = self.engine.player_by_name("Alice")["decision_traces"][-1]
+        self.assertEqual(public_action["action"], "all_in_raise")
+        self.assertEqual(stored_trace["action"], public_action["action"])
+        self.assertEqual(stored_trace["sampled_action"], "raise")
+        self.assertEqual(stored_trace["final_decision_action"], "all_in")
+
     def test_private_trace_cannot_override_trusted_audit_envelope(self):
         decision, counter = self.engine.choose_npc_action("Alice")
         forged = NPCDecision(
@@ -630,7 +683,8 @@ class TestEngineNPCStrategy(unittest.TestCase):
             for forbidden in (
                 "profile", "memory", "weights", "draw", "decision_trace",
                 "strategy_rng_counter", "sizing", "unclamped_target",
-                "final_target", "clamped_to_all_in",
+                "final_target", "clamped_to_all_in", "sampled_action",
+                "final_decision_action",
             ):
                 self.assertNotIn(forbidden, payload)
 

@@ -191,12 +191,14 @@ _PREFLOP_SIZE_MULTIPLES = (2.5, 3.5, 5.0)
 @dataclass(frozen=True)
 class _RaiseSizing:
     bucket: float
+    draw: float
     unclamped_target: int
     final_target: int
 
     def to_trace(self, conversion):
         return {
             "bucket": self.bucket,
+            "draw": self.draw,
             "unclamped_target": self.unclamped_target,
             "final_target": self.final_target,
             "conversion": conversion,
@@ -317,13 +319,13 @@ def _sample_raise_sizing(observation, profile, rng):
 
     if observation.street == "preflop":
         buckets = _PREFLOP_SIZE_MULTIPLES
-        bucket, _ = sample_weighted(
+        bucket, draw = sample_weighted(
             dict(zip(buckets, profile.size_preference)), rng
         )
         increment = round(observation.big_blind * bucket)
     else:
         buckets = _POSTFLOP_SIZE_BUCKETS
-        bucket, _ = sample_weighted(
+        bucket, draw = sample_weighted(
             dict(zip(buckets, profile.size_preference)), rng
         )
         increment = round(legal.pot_total * bucket)
@@ -335,7 +337,7 @@ def _sample_raise_sizing(observation, profile, rng):
         legal.min_raise_to,
         min(unclamped_target, legal.max_raise_to),
     )
-    return _RaiseSizing(bucket, unclamped_target, final_target)
+    return _RaiseSizing(bucket, draw, unclamped_target, final_target)
 
 
 def sample_raise_to(observation, profile, rng):
@@ -352,12 +354,14 @@ def choose_action(observation, profile, memory, rng):
         for action, weight in raw.items()
     }
     probabilities = normalize_weights(noisy)
-    action, draw = sample_weighted(probabilities, rng)
+    sampled_action, draw = sample_weighted(probabilities, rng)
+    action = sampled_action
     amount = None
     trace = {
         "context": build_context(observation).to_dict(),
         "weights": probabilities,
         "draw": draw,
+        "sampled_action": sampled_action,
     }
     if action == "raise":
         sizing = _sample_raise_sizing(observation, profile, rng)
@@ -370,6 +374,7 @@ def choose_action(observation, profile, memory, rng):
         else:
             amount = sizing.final_target
             trace["sizing"] = sizing.to_trace("raise")
+    trace["final_decision_action"] = action
     return NPCDecision(
         action,
         amount,
