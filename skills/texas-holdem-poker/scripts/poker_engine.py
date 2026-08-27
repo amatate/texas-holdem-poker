@@ -376,6 +376,13 @@ class PokerEngine:
             "final_stacks": {player["name"]: player["chips"] for player in state["players"]},
             "community_cards": list(state.get("community_cards", [])),
             "showdown_results": copy.deepcopy(state.get("showdown_results", [])),
+            "gross_payouts": copy.deepcopy(state.get("gross_payouts", {})),
+            "invested": copy.deepcopy(state.get("invested", {})),
+            "uncalled_returns": copy.deepcopy(state.get("uncalled_returns", {})),
+            "net_results": copy.deepcopy(state.get("net_results", {})),
+            "side_pots": copy.deepcopy(state.get("side_pots", [])),
+            "winners": copy.deepcopy(state.get("winners", [])),
+            "finish_reason": copy.deepcopy(state.get("finish_reason")),
             "last_action_desc": state.get("last_action_desc", ""),
         })
 

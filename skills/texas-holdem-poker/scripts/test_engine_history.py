@@ -1,3 +1,4 @@
+import copy
 import json
 import io
 import random
@@ -363,3 +364,36 @@ class TestPotAccounting(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "integer"):
             engine.validate_invariants()
+
+    def test_next_hand_archives_structured_accounting_before_clearing(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 500, "Alice": 300, "Bob": 100},
+            hole_cards={
+                "You": ["As", "Ks"],
+                "Alice": ["Qc", "Qh"],
+                "Bob": ["2c", "2d"],
+            },
+            community_cards=["Qs", "Js", "10s", "3c", "4d"],
+        )
+        engine.execute_showdown()
+        accounting_fields = (
+            "gross_payouts", "invested", "uncalled_returns", "net_results",
+            "side_pots", "winners", "finish_reason",
+        )
+        completed_accounting = {
+            field: copy.deepcopy(engine.state[field]) for field in accounting_fields
+        }
+        completed_side_pots = engine.state["side_pots"]
+
+        engine.start_next_hand()
+
+        summary = engine.state["hand_summaries"][-1]
+        self.assertTrue(set(accounting_fields).issubset(summary))
+        self.assertEqual(
+            {field: summary[field] for field in accounting_fields},
+            completed_accounting,
+        )
+        completed_side_pots[0]["contributors"].append("Mallory")
+        self.assertNotIn("Mallory", summary["side_pots"][0]["contributors"])
