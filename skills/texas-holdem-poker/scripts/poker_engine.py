@@ -152,6 +152,23 @@ class PokerEngine:
     def migrate_state(self, state):
         if state.get("schema_version", 1) > SCHEMA_VERSION:
             raise ValueError("state schema is newer than this engine")
+
+        player_defaults = {
+            "chips": 0,
+            "hole_cards": [],
+            "folded": False,
+            "all_in": False,
+            "eliminated": False,
+            "current_bet": 0,
+            "total_bet_in_hand": 0,
+            "last_action": "",
+            "has_acted": False,
+        }
+        for player in state.get("players", []):
+            for key, default in player_defaults.items():
+                if key not in player:
+                    player[key] = list(default) if isinstance(default, list) else default
+
         state.setdefault("game_id", str(uuid4()))
         state.setdefault("rng_seed", 0)
         state.setdefault("event_log", [])
