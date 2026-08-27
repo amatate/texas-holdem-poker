@@ -89,14 +89,15 @@ def _guarded_showdown_results(state):
     ):
         return []
 
-    known_players = {
+    eligible_showdown_players = {
         player.get("name") for player in state.get("players", [])
+        if not player.get("folded", False)
     }
     results = []
     projected_names = set()
     for row in state.get("showdown_snapshot", []):
         name = row.get("name")
-        if name not in known_players or name in projected_names:
+        if name not in eligible_showdown_players or name in projected_names:
             continue
         results.append(_project_fields(row, PUBLIC_SHOWDOWN_FIELDS))
         projected_names.add(name)

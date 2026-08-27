@@ -74,7 +74,6 @@ class TestStateViews(unittest.TestCase):
                 "score_repr": "(0, [14])",
             }
             for player in self.engine.state["players"]
-            if not player["folded"]
         ]
         self.engine.state["showdown_results"] = copy.deepcopy(snapshot)
         self.engine.state["showdown_snapshot"] = copy.deepcopy(snapshot)
