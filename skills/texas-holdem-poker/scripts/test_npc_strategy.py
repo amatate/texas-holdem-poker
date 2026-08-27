@@ -1,10 +1,26 @@
+import copy
+import hashlib
 import json
+import random
+import tempfile
 import unittest
 from dataclasses import FrozenInstanceError
+from pathlib import Path
+from unittest.mock import patch
 
-from npc_strategy import LegalActions, NPCObservation, build_context
+from npc_profiles import NPCProfile
+from npc_strategy import (
+    LegalActions,
+    NPCDecision,
+    NPCObservation,
+    action_weights,
+    build_context,
+    choose_action,
+    normalize_weights,
+    sample_weighted,
+)
 from poker_engine import PokerEngine
-from state_views import _position_for_player, npc_observation
+from state_views import _position_for_player, npc_observation, player_view, public_view
 
 
 def make_observation(**overrides):
@@ -37,6 +53,24 @@ def make_observation(**overrides):
     }
     values.update(overrides)
     return NPCObservation(**values)
+
+
+def make_profile():
+    return NPCProfile.from_dict({
+        "preflop_initiative": 0.65,
+        "preflop_reraise": 0.35,
+        "preflop_calling": 0.45,
+        "position_sensitivity": 0.70,
+        "postflop_initiative": 0.60,
+        "delayed_action": 0.30,
+        "weak_hand_pressure": 0.22,
+        "draw_aggression": 0.58,
+        "pressure_resistance": 0.50,
+        "size_preference": [0.35, 0.45, 0.20],
+        "stack_pressure": 0.40,
+        "adaptation_rate": 0.10,
+        "volatility": 0.25,
+    })
 
 
 class TestNPCObservation(unittest.TestCase):
@@ -198,6 +232,230 @@ class TestNPCObservation(unittest.TestCase):
         self.assertEqual(context.position_score, 0.0)
         self.assertEqual(context.pot_odds, 0.0)
         self.assertEqual(context.effective_stack_bb, 0.0)
+
+
+class TestMixedStrategy(unittest.TestCase):
+    def setUp(self):
+        self.profile = make_profile()
+
+    def test_weights_include_only_legal_actions_in_stable_order(self):
+        observation = make_observation(actions=("all_in", "fold", "call"), to_call=20)
+
+        weights = action_weights(observation, self.profile, {})
+
+        self.assertEqual(tuple(weights), ("fold", "call", "all_in"))
+        self.assertTrue(all(value >= 0.0 for value in weights.values()))
+
+    def test_decision_is_legal_and_seed_reproducible(self):
+        observation = make_observation(
+            actions=("fold", "call", "raise", "all_in"), to_call=20
+        )
+
+        left = choose_action(observation, self.profile, {}, random.Random(77))
+        right = choose_action(observation, self.profile, {}, random.Random(77))
+
+        self.assertEqual(left, right)
+        self.assertIn(left.action, observation.legal.actions)
+        self.assertEqual(
+            left.amount,
+            observation.legal.min_raise_to if left.action == "raise" else None,
+        )
+
+    def test_same_strength_has_action_probability_overlap(self):
+        observation = make_observation(hand_strength=0.45, draw_strength=0.15)
+
+        seen = {
+            choose_action(observation, self.profile, {}, random.Random(seed)).action
+            for seed in range(200)
+        }
+
+        self.assertGreaterEqual(len(seen), 2)
+
+    def test_late_position_increases_unopened_preflop_raise_weight(self):
+        early = make_observation(street="preflop", position="utg", prior_raise_count=0)
+        late = make_observation(street="preflop", position="button", prior_raise_count=0)
+
+        self.assertGreater(
+            action_weights(late, self.profile, {})["raise"],
+            action_weights(early, self.profile, {})["raise"],
+        )
+
+    def test_postflop_initiative_increases_continuation_pressure(self):
+        passive = make_observation(street="flop", had_initiative=False)
+        initiative = make_observation(street="flop", had_initiative=True)
+
+        self.assertGreater(
+            action_weights(initiative, self.profile, {})["raise"],
+            action_weights(passive, self.profile, {})["raise"],
+        )
+
+    def test_strong_hands_can_slow_play_and_draws_can_apply_pressure(self):
+        strong = make_observation(
+            street="turn", hand_strength=0.90, draw_strength=0.0,
+            actions=("check", "raise"),
+        )
+        weak = make_observation(
+            street="turn", hand_strength=0.18, draw_strength=0.0,
+            actions=("check", "raise"),
+        )
+        drawing = make_observation(
+            street="turn", hand_strength=0.18, draw_strength=0.80,
+            actions=("check", "raise"),
+        )
+
+        strong_weights = action_weights(strong, self.profile, {})
+        weak_weights = action_weights(weak, self.profile, {})
+        drawing_weights = action_weights(drawing, self.profile, {})
+        self.assertGreater(strong_weights["check"], 0.0)
+        self.assertGreater(weak_weights["raise"], 0.0)
+        self.assertGreater(drawing_weights["raise"], weak_weights["raise"])
+
+    def test_normalization_rejects_an_empty_distribution(self):
+        with self.assertRaisesRegex(ValueError, "no legal action weight"):
+            normalize_weights({"fold": 0.0, "call": -1.0})
+
+    def test_weighted_sampling_uses_mapping_order_at_boundaries(self):
+        class FixedRandom:
+            def random(self):
+                return 0.25
+
+        action, draw = sample_weighted(
+            {"fold": 0.25, "call": 0.25, "raise": 0.50}, FixedRandom()
+        )
+
+        self.assertEqual((action, draw), ("fold", 0.25))
+
+
+class TestEngineNPCStrategy(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.temporary_directory.name) / "game.json"
+        self.engine = PokerEngine(self.state_path)
+        self.engine.init_game(
+            ["You", "Alice", "Bob"], rng_seed=131, dealer_button=1
+        )
+        self.assertEqual(self.engine.get_current_player_name(), "Alice")
+
+    def tearDown(self):
+        self.temporary_directory.cleanup()
+
+    def test_engine_strategy_stream_replays_from_sha256_without_touching_deals(self):
+        before_deal_counter = self.engine.state["rng_counter"]
+        expected_counter = self.engine.state["strategy_rng_counter"]
+        digest = hashlib.sha256(
+            (
+                f"{self.engine.state['game_id']}:"
+                f"{self.engine.state['rng_seed']}:{expected_counter}"
+            ).encode("utf-8")
+        ).digest()
+        observation = npc_observation(
+            self.engine.state, "Alice", self.engine.legal_actions("Alice")
+        )
+        expected = choose_action(
+            observation,
+            NPCProfile.from_dict(self.engine.player_by_name("Alice")["profile"]),
+            self.engine.player_by_name("Alice")["memory"],
+            random.Random(int.from_bytes(digest, "big")),
+        )
+
+        decision, counter = self.engine.choose_npc_action("Alice")
+        replay, replay_counter = self.engine.choose_npc_action("Alice")
+
+        self.assertEqual((decision, counter), (expected, expected_counter))
+        self.assertEqual((replay, replay_counter), (decision, counter))
+        self.assertEqual(self.engine.state["rng_counter"], before_deal_counter)
+        self.assertEqual(self.engine.state["strategy_rng_counter"], expected_counter)
+
+    def test_success_atomically_applies_action_trace_and_one_counter_step(self):
+        decision, counter = self.engine.choose_npc_action("Alice")
+        before_deal_counter = self.engine.state["rng_counter"]
+
+        result = self.engine.try_npc_action("Alice", decision, counter)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.engine.state["strategy_rng_counter"], counter + 1)
+        self.assertEqual(self.engine.state["rng_counter"], before_deal_counter)
+        self.assertEqual(self.engine.state["event_log"][-1]["player"], "Alice")
+        traces = self.engine.player_by_name("Alice")["decision_traces"]
+        self.assertEqual(len(traces), 1)
+        self.assertEqual(traces[0]["action"], decision.action)
+        self.assertEqual(traces[0]["weights"], decision.private_trace["weights"])
+        self.assertEqual(traces[0]["draw"], decision.private_trace["draw"])
+
+    def test_stale_counter_rejection_changes_neither_memory_nor_file(self):
+        decision, counter = self.engine.choose_npc_action("Alice")
+        before_state = copy.deepcopy(self.engine.state)
+        before_file = self.state_path.read_bytes()
+
+        result = self.engine.try_npc_action("Alice", decision, counter + 1)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.engine.state, before_state)
+        self.assertEqual(self.state_path.read_bytes(), before_file)
+
+    def test_illegal_or_non_npc_decision_is_rejected_without_consuming_counter(self):
+        counter = self.engine.state["strategy_rng_counter"]
+        illegal = NPCDecision("dance", None, {"weights": {"dance": 1.0}, "draw": 0.2})
+        before = copy.deepcopy(self.engine.state)
+
+        illegal_result = self.engine.try_npc_action("Alice", illegal, counter)
+        human_result = self.engine.try_npc_action("You", illegal, counter)
+
+        self.assertFalse(illegal_result["ok"])
+        self.assertFalse(human_result["ok"])
+        self.assertEqual(self.engine.state, before)
+
+    def test_persistence_failure_rolls_back_action_trace_and_counter(self):
+        decision, counter = self.engine.choose_npc_action("Alice")
+        before_state = copy.deepcopy(self.engine.state)
+        before_file = self.state_path.read_bytes()
+
+        with patch.object(
+            self.engine, "save_state_atomic", side_effect=OSError("disk unavailable")
+        ):
+            result = self.engine.try_npc_action("Alice", decision, counter)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "PERSISTENCE_ERROR")
+        self.assertEqual(self.engine.state, before_state)
+        self.assertEqual(self.state_path.read_bytes(), before_file)
+
+    def test_private_strategy_data_never_appears_in_public_surfaces(self):
+        decision, counter = self.engine.choose_npc_action("Alice")
+        result = self.engine.try_npc_action("Alice", decision, counter)
+        self.assertTrue(result["ok"])
+
+        public_payload = json.dumps(public_view(self.engine.state), sort_keys=True)
+        player_payload = json.dumps(player_view(self.engine.state, "You"), sort_keys=True)
+        events_payload = json.dumps(self.engine.state["event_log"], sort_keys=True)
+        for payload in (public_payload, player_payload, events_payload):
+            for forbidden in (
+                "profile", "memory", "weights", "draw", "decision_trace",
+                "strategy_rng_counter",
+            ):
+                self.assertNotIn(forbidden, payload)
+
+    def test_private_traces_are_capped_at_latest_two_hundred(self):
+        alice = self.engine.player_by_name("Alice")
+        alice["decision_traces"] = [{"sequence": value} for value in range(200)]
+        decision, counter = self.engine.choose_npc_action("Alice")
+
+        result = self.engine.try_npc_action("Alice", decision, counter)
+
+        self.assertTrue(result["ok"])
+        traces = self.engine.player_by_name("Alice")["decision_traces"]
+        self.assertEqual(len(traces), 200)
+        self.assertEqual(traces[0]["sequence"], 1)
+
+    def test_migration_defaults_strategy_counter_without_advancing_deal_counter(self):
+        state = copy.deepcopy(self.engine.state)
+        original_deal_counter = state["rng_counter"]
+        del state["strategy_rng_counter"]
+
+        migrated = self.engine.migrate_state(state)
+
+        self.assertEqual(migrated["strategy_rng_counter"], 0)
+        self.assertEqual(migrated["rng_counter"], original_deal_counter)
 
 
 if __name__ == "__main__":

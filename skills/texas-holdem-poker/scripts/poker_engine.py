@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 import random
 import sys
@@ -11,7 +12,7 @@ from itertools import combinations
 from pathlib import Path
 from uuid import uuid4
 
-from npc_profiles import generate_profiles
+from npc_profiles import NPCProfile, generate_profiles
 
 
 SCHEMA_VERSION = 2
@@ -376,6 +377,7 @@ class PokerEngine:
         if state.get("rng_seed") is None:
             state["rng_seed"] = self._derive_migration_seed(state)
         state.setdefault("rng_counter", max(0, state.get("hand_count", 0)))
+        state.setdefault("strategy_rng_counter", 0)
         state.setdefault("game_id", str(uuid4()))
         state.setdefault("event_log", [])
         state.setdefault("hand_summaries", [])
@@ -529,10 +531,13 @@ class PokerEngine:
         for field in (
             "pot", "initial_total_chips", "current_round_highest_bet",
             "last_raise_increment", "rng_seed", "rng_counter",
+            "strategy_rng_counter",
         ):
             self._require_integer(state.get(field, 0), field)
         if state.get("rng_counter", 0) < 0:
             raise InvalidStateError("rng_counter cannot be negative")
+        if state.get("strategy_rng_counter", 0) < 0:
+            raise InvalidStateError("strategy_rng_counter cannot be negative")
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 self._require_integer(player.get(field, 0), field)
@@ -572,6 +577,10 @@ class PokerEngine:
                 raise InvalidStateError("event log prefix is immutable")
             if state.get("rng_counter", 0) < previous_state.get("rng_counter", 0):
                 raise InvalidStateError("rng_counter cannot decrease")
+            if state.get("strategy_rng_counter", 0) < previous_state.get(
+                "strategy_rng_counter", 0
+            ):
+                raise InvalidStateError("strategy_rng_counter cannot decrease")
             if (
                 "showdown_snapshot" in previous_state
                 and state.get("hand_count") == previous_state.get("hand_count")
@@ -748,6 +757,161 @@ class PokerEngine:
             return self.error_result(error)
         return {"ok": True, "state": state}
 
+    @staticmethod
+    def _validated_npc_profile(player):
+        if player.get("name") == "You" or "profile" not in player:
+            raise InvalidActionError(f"{player.get('name', 'player')} is not an NPC")
+        try:
+            profile = NPCProfile.from_dict(player["profile"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise InvalidStateError("NPC profile is malformed") from error
+        if any(
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or not 0.0 <= value <= 1.0
+            for value in profile.scalar_values()
+        ):
+            raise InvalidStateError("NPC profile parameters must be normalized")
+        if (
+            len(profile.size_preference) != 3
+            or any(
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value < 0.0
+                for value in profile.size_preference
+            )
+            or not math.isclose(sum(profile.size_preference), 1.0)
+        ):
+            raise InvalidStateError("NPC size preferences must be normalized")
+        return profile
+
+    def _strategy_rng(self, counter):
+        game_id = self.state.get("game_id")
+        seed = self.state.get("rng_seed")
+        self._require_integer(seed, "rng_seed")
+        self._require_integer(counter, "strategy_rng_counter")
+        if type(game_id) is not str or not game_id:
+            raise InvalidStateError("game_id must be a non-empty string")
+        if counter < 0:
+            raise InvalidStateError("strategy_rng_counter cannot be negative")
+        digest = hashlib.sha256(
+            f"{game_id}:{seed}:{counter}".encode("utf-8")
+        ).digest()
+        return random.Random(int.from_bytes(digest, "big"))
+
+    def choose_npc_action(self, player_name):
+        """Choose without consuming the persisted strategy stream."""
+        from npc_strategy import choose_action
+        from state_views import npc_observation
+
+        self.validate_invariants()
+        if self.get_current_player_name() != player_name:
+            raise InvalidActionError(f"It is not {player_name}'s turn.")
+        player = self.player_by_name(player_name)
+        profile = self._validated_npc_profile(player)
+        counter = self.state["strategy_rng_counter"]
+        observation = npc_observation(
+            self.state, player_name, self.legal_actions(player_name)
+        )
+        decision = choose_action(
+            observation, profile, copy.deepcopy(player.get("memory", {})),
+            self._strategy_rng(counter),
+        )
+        return decision, counter
+
+    def _validate_npc_decision(self, player_name, decision, expected_counter):
+        from npc_strategy import NPCDecision
+
+        self._require_integer(expected_counter, "expected strategy counter")
+        if expected_counter != self.state.get("strategy_rng_counter"):
+            raise InvalidActionError("stale NPC strategy counter")
+        if self.get_current_player_name() != player_name:
+            raise InvalidActionError(f"It is not {player_name}'s turn.")
+        player = self.player_by_name(player_name)
+        self._validated_npc_profile(player)
+        if not isinstance(decision, NPCDecision):
+            raise InvalidActionError("NPC decision has an invalid type")
+        legal = self.legal_actions(player_name)
+        if decision.action not in legal["actions"]:
+            raise InvalidActionError(
+                f"Action {decision.action} is not legal for {player_name}."
+            )
+        if decision.action == "raise":
+            if type(decision.amount) is not int:
+                raise InvalidActionError("NPC raise amount must be an integer")
+            if not legal["min_raise_to"] <= decision.amount <= legal["max_raise_to"]:
+                raise InvalidActionError("NPC raise amount is outside legal bounds")
+        elif decision.amount is not None:
+            raise InvalidActionError("only an NPC raise may include an amount")
+        trace = decision.private_trace
+        if type(trace) is not dict:
+            raise InvalidActionError("NPC private trace must be an object")
+        weights = trace.get("weights")
+        draw = trace.get("draw")
+        if (
+            type(weights) is not dict
+            or decision.action not in weights
+            or set(weights) - set(legal["actions"])
+            or any(
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value < 0.0
+                for value in weights.values()
+            )
+            or not math.isclose(sum(weights.values()), 1.0)
+            or type(draw) not in (int, float)
+            or not math.isfinite(draw)
+            or not 0.0 <= draw <= 1.0
+        ):
+            raise InvalidActionError("NPC private trace is malformed")
+        try:
+            json.dumps(trace)
+        except (TypeError, ValueError) as error:
+            raise InvalidActionError("NPC private trace is not serializable") from error
+        return player
+
+    def try_npc_action(self, player_name, decision, expected_counter):
+        try:
+            self.validate_invariants()
+        except Exception as error:
+            return self.error_result(error)
+
+        def transition(_state):
+            player = self._validate_npc_decision(
+                player_name, decision, expected_counter
+            )
+            trace = {
+                "hand_count": self.state.get("hand_count", 0),
+                "street": self.state.get("round"),
+                "action": decision.action,
+                "amount": decision.amount,
+                **copy.deepcopy(decision.private_trace),
+            }
+            self._process_action(
+                player_name,
+                decision.action,
+                decision.amount if decision.amount is not None else 0,
+            )
+            traces = player.setdefault("decision_traces", [])
+            traces.append(trace)
+            player["decision_traces"] = traces[-200:]
+            self.state["strategy_rng_counter"] = expected_counter + 1
+
+        try:
+            self.apply_and_save(transition)
+        except InvalidActionError as error:
+            return self.invalid_action_result(error)
+        except Exception as error:
+            return self.error_result(error)
+
+        from state_views import player_view
+
+        try:
+            state = player_view(self.state, player_name)
+        except Exception as error:
+            return self.error_result(error)
+        return {"ok": True, "state": state}
+
     def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
         player_names = list(player_names)
         self._validate_player_names(player_names)
@@ -792,6 +956,7 @@ class PokerEngine:
             "game_id": str(uuid4()),
             "rng_seed": actual_seed,
             "rng_counter": 0,
+            "strategy_rng_counter": 0,
             "initial_total_chips": start_chips * len(players),
             "event_log": [],
             "hand_summaries": [],

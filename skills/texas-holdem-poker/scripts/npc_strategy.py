@@ -8,6 +8,7 @@ order, and other NPC private records unavailable by construction.
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 
 
 class FrozenMapping(Mapping):
@@ -169,4 +170,142 @@ def build_context(observation):
         hand_strength=observation.hand_strength,
         draw_strength=observation.draw_strength,
         hand_group=hand_group,
+    )
+
+
+@dataclass(frozen=True)
+class NPCDecision:
+    action: str
+    amount: int | None
+    private_trace: dict
+
+    def __post_init__(self):
+        object.__setattr__(self, "private_trace", copy.deepcopy(self.private_trace))
+
+
+_ACTION_ORDER = ("fold", "check", "call", "raise", "all_in")
+
+
+def _ordered_legal_actions(observation):
+    legal = set(observation.legal.actions)
+    return tuple(action for action in _ACTION_ORDER if action in legal)
+
+
+def action_weights(observation, profile, memory):
+    """Return mixed-strategy weights for exactly the engine-legal actions."""
+    del memory  # Task 5 applies bounded public-memory adjustments.
+    context = build_context(observation)
+    actions = _ordered_legal_actions(observation)
+    weights = {action: 0.03 for action in actions}
+    if not weights:
+        return weights
+
+    passive = "call" if "call" in weights else "check" if "check" in weights else None
+    aggressive = "raise" if "raise" in weights else "all_in" if "all_in" in weights else None
+    short_stack = max(0.0, 1.0 - min(context.effective_stack_bb / 40.0, 1.0))
+
+    if observation.street == "preflop":
+        if observation.prior_raise_count:
+            if aggressive:
+                weights[aggressive] += profile.preflop_reraise * (
+                    0.15 + 0.85 * context.hand_strength
+                )
+            if passive:
+                weights[passive] += profile.preflop_calling * (
+                    0.20 + 0.80 * context.hand_strength
+                )
+        else:
+            position_bonus = (
+                context.position_score * profile.position_sensitivity * 0.55
+            )
+            if aggressive:
+                weights[aggressive] += profile.preflop_initiative * (
+                    0.10 + 0.90 * context.hand_strength + position_bonus
+                )
+            if passive:
+                weights[passive] += profile.preflop_calling * (
+                    0.25 + 0.65 * context.hand_strength
+                )
+    else:
+        if aggressive:
+            value_pressure = context.hand_strength * profile.postflop_initiative
+            draw_pressure = context.draw_strength * profile.draw_aggression
+            weak_pressure = (
+                (1.0 - context.hand_strength)
+                * profile.weak_hand_pressure
+                * 0.45
+            )
+            initiative_pressure = (
+                profile.postflop_initiative * 0.25
+                if observation.had_initiative else 0.0
+            )
+            weights[aggressive] += (
+                value_pressure + draw_pressure + weak_pressure + initiative_pressure
+            )
+        if passive:
+            slow_play = (
+                context.hand_strength * profile.delayed_action
+                + context.draw_strength * (1.0 - profile.draw_aggression) * 0.35
+            )
+            resistance = (
+                profile.pressure_resistance
+                * (context.hand_strength + context.draw_strength * 0.45)
+                if observation.legal.to_call else 0.20
+            )
+            weights[passive] += slow_play + resistance
+
+    if aggressive:
+        weights[aggressive] += short_stack * profile.stack_pressure * (
+            0.15 + context.hand_strength * 0.35
+        )
+    if "fold" in weights:
+        price_pressure = max(0.0, context.pot_odds - context.hand_strength)
+        weak_fold = (1.0 - context.hand_strength) * (
+            0.40 if observation.legal.to_call else 0.05
+        )
+        weights["fold"] += price_pressure + weak_fold
+    return weights
+
+
+def normalize_weights(weights):
+    positive = {
+        action: max(0.0, float(weight))
+        for action, weight in weights.items()
+        if math.isfinite(float(weight))
+    }
+    total = sum(positive.values())
+    if total <= 0.0:
+        raise ValueError("strategy produced no legal action weight")
+    return {action: weight / total for action, weight in positive.items()}
+
+
+def sample_weighted(weights, rng):
+    draw = rng.random()
+    cumulative = 0.0
+    for action, probability in weights.items():
+        cumulative += probability
+        if draw <= cumulative:
+            return action, draw
+    return next(reversed(weights)), draw
+
+
+def choose_action(observation, profile, memory, rng):
+    raw = action_weights(observation, profile, memory)
+    noisy = {
+        action: weight * rng.uniform(
+            1.0 - profile.volatility, 1.0 + profile.volatility
+        )
+        for action, weight in raw.items()
+    }
+    probabilities = normalize_weights(noisy)
+    action, draw = sample_weighted(probabilities, rng)
+    amount = observation.legal.min_raise_to if action == "raise" else None
+    return NPCDecision(
+        action,
+        amount,
+        {
+            "context": build_context(observation).to_dict(),
+            "weights": probabilities,
+            "draw": draw,
+        },
     )
