@@ -197,6 +197,39 @@ class TestOrderAndStreetProgression(unittest.TestCase):
             engine.state["community_cards"],
         )
 
+    def test_one_caller_against_all_ins_runs_out_after_call(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=17, dealer_button=0)
+        configure_action_state(
+            engine,
+            current="You",
+            highest=20,
+            last_full_raise=10,
+            players={"You": (100, 0), "Alice": (0, 20), "Bob": (0, 20)},
+        )
+        engine.player_by_name("Alice")["all_in"] = True
+        engine.player_by_name("Bob")["all_in"] = True
+
+        engine.process_action("You", "call")
+
+        self.assertEqual(engine.state["round"], "finished")
+        self.assertEqual(engine.state["current_player"], -1)
+        self.assertEqual(len(engine.state["community_cards"]), 5)
+        self.assertEqual(
+            [(event["type"], event.get("action")) for event in engine.state["event_log"]],
+            [
+                ("action", "call"),
+                ("street", None),
+                ("street", None),
+                ("street", None),
+            ],
+        )
+        self.assertEqual(
+            [event["next_player"] for event in engine.state["event_log"]],
+            [None, None, None, None],
+        )
+        engine.validate_invariants()
+
 
 if __name__ == "__main__":
     unittest.main()

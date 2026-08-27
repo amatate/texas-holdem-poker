@@ -917,9 +917,14 @@ class PokerEngine:
 
     def advance_round(self, deferred_street_events=None):
         curr_round = self.state["round"]
-        if not any(self.can_act(player) for player in self.state["players"]):
+        eligible_actor_count = sum(
+            self.can_act(player) for player in self.state["players"]
+        )
+        if eligible_actor_count < 2:
             while curr_round in ("preflop", "flop", "turn"):
-                curr_round = self.deal_next_street(curr_round, deferred_street_events)
+                curr_round = self.deal_next_street(
+                    curr_round, deferred_street_events, auto_runout=True
+                )
                 self.reset_betting_round()
             self.state["round"] = "showdown"
             self.execute_showdown()
@@ -931,7 +936,7 @@ class PokerEngine:
             self.state["round"] = "showdown"
             self.execute_showdown()
 
-    def deal_next_street(self, current_street, deferred_street_events=None):
+    def deal_next_street(self, current_street, deferred_street_events=None, auto_runout=False):
         deck = self.state["deck"]
         if current_street == "preflop":
             next_street, card_count = "flop", 3
@@ -946,7 +951,9 @@ class PokerEngine:
         newly_public_cards = [deck.pop() for _ in range(card_count)]
         self.state["community_cards"].extend(newly_public_cards)
         self.state["round"] = next_street
-        self.state["current_player"] = self.find_first_active_player_postflop()
+        self.state["current_player"] = (
+            -1 if auto_runout else self.find_first_active_player_postflop()
+        )
         self.state["last_action_desc"] += f" Transition to {next_street.title()}."
         street_event = {
             "street": next_street,
