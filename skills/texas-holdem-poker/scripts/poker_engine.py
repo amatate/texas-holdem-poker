@@ -25,11 +25,22 @@ PUBLIC_EVENT_FIELDS = {
     },
     "street": {"street", "community_cards", "pot_total", "next_player"},
     "uncalled_return": {"player", "amount", "stack_after", "pot_total"},
-    "showdown_player": {"player", "hole_cards", "hand_rank_name", "score_repr"},
+    "showdown_player": {"player", "hand_rank_name", "score_repr"},
     "pot_award": {"player", "amount", "stack_after", "pot_total"},
     "hand_finished": {"winners", "pot_total"},
     "elimination": {"player"},
     "tournament_finished": {"winner"},
+}
+
+EVENT_CHIP_FIELDS = {
+    "action": {"amount_added", "street_total", "stack_after", "pot_total"},
+    "street": {"pot_total"},
+    "uncalled_return": {"amount", "stack_after", "pot_total"},
+    "showdown_player": set(),
+    "pot_award": {"amount", "stack_after", "pot_total"},
+    "hand_finished": {"pot_total"},
+    "elimination": set(),
+    "tournament_finished": set(),
 }
 
 # Card representation: Rank (2-A), Suit (s, h, d, c)
@@ -246,6 +257,11 @@ class PokerEngine:
             player.get("current_bet", 0) for player in state.get("players", [])
         )
 
+    @staticmethod
+    def _require_integer(value, field):
+        if type(value) is not int:
+            raise ValueError(f"{field} must be an integer")
+
     def append_event(self, event_type="action", *, state=None, **fields):
         state = self.state if state is None else state
         if event_type not in PUBLIC_EVENT_FIELDS:
@@ -256,6 +272,9 @@ class PokerEngine:
             raise ValueError(
                 f"private or unsupported fields for {event_type}: {sorted(unexpected)}"
             )
+        for field in EVENT_CHIP_FIELDS[event_type]:
+            if field in fields:
+                self._require_integer(fields[field], f"event {field}")
 
         event_ids = [event.get("event_id", 0) for event in state.get("event_log", [])]
         event = {
@@ -263,13 +282,22 @@ class PokerEngine:
             "type": event_type,
             "hand_count": state.get("hand_count", 0),
         }
-        event.update(fields)
+        event.update(copy.deepcopy(fields))
         state.setdefault("event_log", []).append(event)
         return event
 
     def validate_invariants(self, state=None, previous_state=None):
         state = self.state if state is None else state
         players = state.get("players", [])
+        for field in (
+            "pot", "initial_total_chips", "current_round_highest_bet",
+            "last_raise_increment",
+        ):
+            self._require_integer(state.get(field, 0), field)
+        for player in players:
+            for field in ("chips", "current_bet", "total_bet_in_hand"):
+                self._require_integer(player.get(field, 0), field)
+
         total_chips = sum(player.get("chips", 0) for player in players)
         total_bets = sum(player.get("current_bet", 0) for player in players)
         if total_chips + total_bets + state.get("pot", 0) != state.get("initial_total_chips", 0):
@@ -292,6 +320,11 @@ class PokerEngine:
             ):
                 raise ValueError("current round highest bet cannot decrease")
 
+        if previous_state is not None:
+            original_events = previous_state.get("event_log", [])
+            if state.get("event_log", [])[:len(original_events)] != original_events:
+                raise ValueError("event log prefix is immutable")
+
         current_player = state.get("current_player", -1)
         if state.get("round") in ("finished", "showdown"):
             if current_player != -1:
@@ -306,6 +339,11 @@ class PokerEngine:
             event_type = event.get("type")
             if event_type not in PUBLIC_EVENT_FIELDS:
                 raise ValueError("unsupported public event type")
+            self._require_integer(event.get("event_id"), "event_id")
+            self._require_integer(event.get("hand_count"), "event hand_count")
+            for field in EVENT_CHIP_FIELDS[event_type]:
+                if field in event:
+                    self._require_integer(event[field], f"event {field}")
             if event.get("event_id", 0) <= previous_event_id:
                 raise ValueError("event ids must be monotonic")
             if set(event) - {"event_id", "type", "hand_count"} - PUBLIC_EVENT_FIELDS[event_type]:

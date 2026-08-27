@@ -110,3 +110,67 @@ class TestPersistenceAndHistory(unittest.TestCase):
         summary = engine.state["hand_summaries"][-1]
         self.assertEqual(summary["hand_count"], 1)
         self.assertEqual(summary["start_stacks"], starting_stacks)
+
+    def test_saved_transition_rejects_rewritten_event_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=7)
+            engine.process_action(engine.get_current_player_name(), "call")
+            before_file = path.read_bytes()
+            before_state = json.loads(json.dumps(engine.state))
+
+            with self.assertRaisesRegex(ValueError, "event log prefix"):
+                engine.apply_and_save(
+                    lambda state: state["event_log"][0].update(action="fold")
+                )
+
+            self.assertEqual(engine.state, before_state)
+            self.assertEqual(path.read_bytes(), before_file)
+
+    def test_saved_transition_rejects_removed_event_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=8)
+            engine.process_action(engine.get_current_player_name(), "call")
+            before_file = path.read_bytes()
+            before_state = json.loads(json.dumps(engine.state))
+
+            with self.assertRaisesRegex(ValueError, "event log prefix"):
+                engine.apply_and_save(lambda state: state["event_log"].pop())
+
+            self.assertEqual(engine.state, before_state)
+            self.assertEqual(path.read_bytes(), before_file)
+
+    def test_generic_showdown_event_rejects_hole_cards(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=9)
+
+        with self.assertRaisesRegex(ValueError, "private or unsupported"):
+            engine.append_event(
+                "showdown_player", player="Alice", hole_cards=["As", "Ks"]
+            )
+
+    def test_invariant_rejects_fractional_chip_values(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=10)
+
+        with self.assertRaisesRegex(ValueError, "integer"):
+            engine.apply_and_save(lambda state: state.update(pot=0.0))
+
+    def test_public_event_snapshots_mutable_values(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=11)
+        community_cards = ["As", "Ks", "Qs"]
+        event = engine.append_event(
+            "street",
+            street="flop",
+            community_cards=community_cards,
+            pot_total=0,
+            next_player="Alice",
+        )
+
+        community_cards.append("Js")
+
+        self.assertEqual(event["community_cards"], ["As", "Ks", "Qs"])
