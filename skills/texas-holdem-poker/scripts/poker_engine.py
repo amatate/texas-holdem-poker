@@ -201,6 +201,7 @@ class PokerEngine:
         state.setdefault("event_log", [])
         state.setdefault("hand_summaries", [])
         state.setdefault("hand_start_stacks", {})
+        state.setdefault("raise_closed_for", [])
         state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
         state["initial_total_chips"] = state.get(
             "initial_total_chips",
@@ -453,6 +454,38 @@ class PokerEngine:
             return players[curr_idx]["name"]
         return None
 
+    def player_by_name(self, player_name, state=None):
+        state = self.state if state is None else state
+        for player in state.get("players", []):
+            if player["name"] == player_name:
+                return player
+        raise ValueError(f"Unknown player: {player_name}")
+
+    def legal_actions(self, player_name):
+        player = self.player_by_name(player_name)
+        to_call = max(0, self.state["current_round_highest_bet"] - player["current_bet"])
+        max_raise_to = player["current_bet"] + player["chips"]
+        min_raise_to = (
+            self.state["current_round_highest_bet"]
+            + self.state["last_raise_increment"]
+        )
+        can_raise = (
+            player_name not in self.state.get("raise_closed_for", [])
+            and max_raise_to >= min_raise_to
+        )
+        actions = ["fold", "call" if to_call else "check"]
+        if can_raise:
+            actions.append("raise")
+        if player["chips"]:
+            actions.append("all_in")
+        return {
+            "actions": actions,
+            "to_call": min(to_call, player["chips"]),
+            "min_raise_to": min_raise_to if can_raise else None,
+            "max_raise_to": max_raise_to,
+            "can_raise": can_raise,
+        }
+
     def init_game(self, player_names, start_chips=1000, rng_seed=None):
         rng = random.Random(rng_seed)
         self._rng = rng
@@ -487,6 +520,7 @@ class PokerEngine:
             "community_cards": [],
             "pot": 0,
             "current_round_highest_bet": 0,
+            "raise_closed_for": [],
             "current_player": -1,
             "round": "finished", # Will transition to preflop on next_hand
             "last_action_desc": "Game initialized."
@@ -584,6 +618,7 @@ class PokerEngine:
 
         self.state["current_round_highest_bet"] = max(sb_post, bb_post)
         self.state["last_raise_increment"] = 10
+        self.state["raise_closed_for"] = []
         
         # In preflop, action starts left of Big Blind
         self.state["current_player"] = self.find_next_active_player(bb_idx)
@@ -612,6 +647,17 @@ class PokerEngine:
             lambda _state: self._process_action(player_name, action_type, amount)
         )
 
+    def _close_raising_for(self, player_name):
+        closed = self.state.setdefault("raise_closed_for", [])
+        if player_name not in closed:
+            closed.append(player_name)
+
+    def _reopen_raising_after_full_raise(self, player_name):
+        self.state["raise_closed_for"] = []
+        for player in self.state["players"]:
+            if player["name"] != player_name:
+                player["has_acted"] = False
+
     def _process_action(self, player_name, action_type, amount=0):
         players = self.state["players"]
         curr_idx = self.state["current_player"]
@@ -623,31 +669,41 @@ class PokerEngine:
         if curr_player["name"] != player_name:
             raise ValueError(f"It is {curr_player['name']}'s turn, not {player_name}'s.")
 
+        self._require_integer(amount, "amount")
+        legal = self.legal_actions(player_name)
+        if action_type == "call" and "check" in legal["actions"]:
+            action_type = "check"
+        if action_type not in legal["actions"]:
+            if action_type == "check" and legal["to_call"]:
+                raise ValueError(f"Cannot check. Must call {legal['to_call']} or fold.")
+            raise ValueError(f"Action {action_type} is not legal for {player_name}.")
+
         highest_bet = self.state["current_round_highest_bet"]
-        call_needed = highest_bet - curr_player["current_bet"]
         action_desc = ""
         amount_added = 0
         action_street = self.state["round"]
 
         if action_type == "fold":
             curr_player["folded"] = True
+            curr_player["has_acted"] = True
+            self._close_raising_for(player_name)
             curr_player["last_action"] = "Fold"
             action_desc = f"{player_name} folds."
             
         elif action_type == "check":
-            if call_needed > 0:
-                raise ValueError(f"Cannot check. Must call {call_needed} or fold.")
             curr_player["last_action"] = "Check"
             curr_player["has_acted"] = True
+            self._close_raising_for(player_name)
             action_desc = f"{player_name} checks."
             
         elif action_type == "call":
-            call_amt = min(call_needed, curr_player["chips"])
+            call_amt = legal["to_call"]
             amount_added = call_amt
             curr_player["chips"] -= call_amt
             curr_player["current_bet"] += call_amt
             curr_player["total_bet_in_hand"] += call_amt
             curr_player["has_acted"] = True
+            self._close_raising_for(player_name)
             
             if curr_player["chips"] == 0:
                 curr_player["all_in"] = True
@@ -658,17 +714,13 @@ class PokerEngine:
                 action_desc = f"{player_name} calls {call_amt}."
                 
         elif action_type == "raise":
-            # amount is the target total bet size for this round
-            last_inc = self.state.get("last_raise_increment", 10)
-            if amount < highest_bet + last_inc and amount < curr_player["chips"] + curr_player["current_bet"]:
-                min_raise = highest_bet + last_inc
-                raise ValueError(f"Raise amount {amount} must be at least {min_raise} or all-in.")
-                
+            if amount < legal["min_raise_to"] or amount > legal["max_raise_to"]:
+                raise ValueError(
+                    f"Raise amount must be between {legal['min_raise_to']} "
+                    f"and {legal['max_raise_to']}."
+                )
+
             raise_added = amount - curr_player["current_bet"]
-            if raise_added > curr_player["chips"]:
-                # If they try to raise more than chips, force All-in
-                raise_added = curr_player["chips"]
-                amount = curr_player["current_bet"] + raise_added
 
             amount_added = raise_added
             curr_player["chips"] -= raise_added
@@ -677,13 +729,9 @@ class PokerEngine:
             curr_player["has_acted"] = True
             
             raise_increment = amount - highest_bet
-            self.state["last_raise_increment"] = max(last_inc, raise_increment)
+            self.state["last_raise_increment"] = raise_increment
             self.state["current_round_highest_bet"] = amount
-            
-            # Since bet increased, everyone else (active, non-all-in) must act again
-            for p in players:
-                if p["name"] != player_name:
-                    p["has_acted"] = False
+            self._reopen_raising_after_full_raise(player_name)
 
             if curr_player["chips"] == 0:
                 curr_player["all_in"] = True
@@ -692,6 +740,42 @@ class PokerEngine:
             else:
                 curr_player["last_action"] = f"Raises to {amount}"
                 action_desc = f"{player_name} raises to {amount}."
+        elif action_type == "all_in":
+            target_total = legal["max_raise_to"]
+            if (
+                target_total > highest_bet
+                and player_name in self.state.get("raise_closed_for", [])
+            ):
+                raise ValueError(f"Raising is closed for {player_name}.")
+
+            amount_added = curr_player["chips"]
+            curr_player["chips"] = 0
+            curr_player["current_bet"] = target_total
+            curr_player["total_bet_in_hand"] += amount_added
+            curr_player["has_acted"] = True
+            curr_player["all_in"] = True
+
+            if target_total <= highest_bet:
+                action_type = "all_in_call"
+                self._close_raising_for(player_name)
+                curr_player["last_action"] = f"All-in calls to {target_total}"
+                action_desc = f"{player_name} is All-in for {target_total}."
+            else:
+                raise_increment = target_total - highest_bet
+                self.state["current_round_highest_bet"] = target_total
+                if raise_increment < self.state["last_raise_increment"]:
+                    action_type = "all_in_raise_short"
+                    for player in players:
+                        if player["has_acted"]:
+                            self._close_raising_for(player["name"])
+                    curr_player["last_action"] = f"All-in raises to {target_total}"
+                    action_desc = f"{player_name} raises All-in to {target_total}."
+                else:
+                    action_type = "all_in_raise"
+                    self.state["last_raise_increment"] = raise_increment
+                    self._reopen_raising_after_full_raise(player_name)
+                    curr_player["last_action"] = f"All-in raises to {target_total}"
+                    action_desc = f"{player_name} raises All-in to {target_total}."
         else:
             raise ValueError(f"Unknown action type: {action_type}")
 
@@ -778,6 +862,7 @@ class PokerEngine:
                 p["has_acted"] = False
             self.state["current_round_highest_bet"] = 0
             self.state["last_raise_increment"] = 10
+            self.state["raise_closed_for"] = []
             
             # Transition to next round
             self.advance_round()
