@@ -27,6 +27,16 @@ ADJUSTABLE_PARAMETERS = frozenset({
 _AGGRESSIVE_ACTIONS = frozenset({
     "raise", "all_in_raise", "all_in_raise_short",
 })
+_ACTION_VALUES = frozenset({
+    "fold", "check", "call", "raise", "all_in_call",
+    "all_in_raise", "all_in_raise_short",
+})
+_ACTION_STREETS = frozenset({"preflop", "flop", "turn", "river"})
+_DEALT_STREETS = frozenset({"flop", "turn", "river"})
+_HAND_RANK_NAMES = frozenset({
+    "High Card", "One Pair", "Two Pair", "Three of a Kind", "Straight",
+    "Flush", "Full House", "Four of a Kind", "Straight Flush",
+})
 
 
 class MemoryValidationError(ValueError):
@@ -148,6 +158,7 @@ def _validated_public_events(events):
     # This local import keeps npc_memory independent at module-import time while
     # using the engine's single authoritative public-event contract.
     from poker_engine import (
+        CANONICAL_CARDS,
         EVENT_CHIP_FIELDS,
         PUBLIC_EVENT_FIELDS,
         REQUIRED_EVENT_FIELDS,
@@ -160,7 +171,7 @@ def _validated_public_events(events):
             raise MemoryValidationError("each public event must be a JSON object")
         event = dict(raw_event)
         event_type = event.get("type")
-        if event_type not in PUBLIC_EVENT_FIELDS:
+        if type(event_type) is not str or event_type not in PUBLIC_EVENT_FIELDS:
             raise MemoryValidationError("memory input contains an unsupported public event")
         allowed = base_fields | PUBLIC_EVENT_FIELDS[event_type]
         unexpected = set(event) - allowed
@@ -179,10 +190,70 @@ def _validated_public_events(events):
                 raise MemoryValidationError(
                     f"public event {integer_field} must be an integer"
                 )
+            if event[integer_field] < 0 or (
+                integer_field == "event_id" and event[integer_field] == 0
+            ):
+                raise MemoryValidationError(
+                    f"public event {integer_field} must be non-negative"
+                )
         if "player" in required and (
             type(event["player"]) is not str or not event["player"]
         ):
             raise MemoryValidationError("public event player must be a non-empty string")
+        next_player = event.get("next_player")
+        if "next_player" in required and not (
+            next_player is None or (type(next_player) is str and next_player)
+        ):
+            raise MemoryValidationError(
+                "public event next_player must be null or a non-empty string"
+            )
+
+        if event_type == "action":
+            if (
+                type(event["street"]) is not str
+                or event["street"] not in _ACTION_STREETS
+            ):
+                raise MemoryValidationError("public action event has an invalid street")
+            if (
+                type(event["action"]) is not str
+                or event["action"] not in _ACTION_VALUES
+            ):
+                raise MemoryValidationError("public action event has an invalid action")
+        elif event_type == "street":
+            if (
+                type(event["street"]) is not str
+                or event["street"] not in _DEALT_STREETS
+            ):
+                raise MemoryValidationError("public street event has an invalid street")
+            cards = event["community_cards"]
+            if type(cards) is not list or any(
+                type(card) is not str or card not in CANONICAL_CARDS for card in cards
+            ):
+                raise MemoryValidationError(
+                    "public street community_cards must be a list of card codes"
+                )
+        elif event_type == "showdown_player":
+            if (
+                type(event["hand_rank_name"]) is not str
+                or event["hand_rank_name"] not in _HAND_RANK_NAMES
+            ):
+                raise MemoryValidationError("public showdown has an invalid hand rank")
+            if type(event["score_repr"]) is not str or not event["score_repr"]:
+                raise MemoryValidationError("public showdown score_repr must be a string")
+        elif event_type == "hand_finished":
+            winners = event["winners"]
+            if type(winners) is not list or any(
+                type(winner) is not str or not winner for winner in winners
+            ):
+                raise MemoryValidationError(
+                    "public hand_finished winners must be a list of player names"
+                )
+        elif event_type == "tournament_finished":
+            winner = event["winner"]
+            if not (winner is None or (type(winner) is str and winner)):
+                raise MemoryValidationError(
+                    "public tournament winner must be null or a player name"
+                )
         validated.append(event)
     return validated
 
@@ -203,19 +274,54 @@ def _derive_adjustments(players, previous):
         stats.fold_to_bet_opportunities for stats in players.values()
     )
     folds = sum(stats.folds_to_bet for stats in players.values())
+    aggressive_actions = sum(stats.aggressive_actions for stats in players.values())
+    aggressive_amount_total = sum(
+        stats.aggressive_amount_total for stats in players.values()
+    )
+    revealed_showdowns = sum(
+        stats.revealed_showdowns for stats in players.values()
+    )
+    strong_showdowns = sum(stats.strong_showdowns for stats in players.values())
+
+    pressure_signals = []
+    weak_pressure_signals = []
 
     if preflop_opportunities:
         raise_rate = _smoothed_rate(
             preflop_raises, preflop_opportunities, prior_rate=.25
         )
         aggression_signal = (raise_rate - .25) * .25
-        adjustments["pressure_resistance"] = aggression_signal
+        pressure_signals.append(aggression_signal)
         adjustments["preflop_reraise"] = aggression_signal
     if fold_opportunities:
         fold_rate = _smoothed_rate(folds, fold_opportunities, prior_rate=.35)
         fold_signal = (fold_rate - .35) * .40
-        adjustments["weak_hand_pressure"] = fold_signal
+        weak_pressure_signals.append(fold_signal)
         adjustments["postflop_initiative"] = fold_signal * .50
+    if aggressive_actions:
+        # Convert mean chips added into a saturating 0..1 intensity before
+        # smoothing it by the decaying number of observations. A single huge
+        # amount can approach, but never exceed, the bounded signal ceiling.
+        mean_amount = aggressive_amount_total / aggressive_actions
+        observed_intensity = mean_amount / (mean_amount + 100.0)
+        smoothed_intensity = (
+            observed_intensity * aggressive_actions + .25 * 4.0
+        ) / (aggressive_actions + 4.0)
+        pressure_signals.append((smoothed_intensity - .25) * .20)
+    if revealed_showdowns:
+        strong_rate = _smoothed_rate(
+            strong_showdowns, revealed_showdowns, prior_rate=.50
+        )
+        weak_pressure_signals.append((.50 - strong_rate) * .20)
+
+    if pressure_signals:
+        adjustments["pressure_resistance"] = max(
+            -.30, min(.30, sum(pressure_signals))
+        )
+    if weak_pressure_signals:
+        adjustments["weak_hand_pressure"] = max(
+            -.30, min(.30, sum(weak_pressure_signals))
+        )
     return adjustments
 
 
@@ -282,7 +388,7 @@ def effective_parameter(base, key, memory, adaptation_rate):
 
 
 def decay_memory(memory, factor=.90):
-    """Return a copy with short-term adjustments decayed after one hand."""
+    """Return a copy with short-term evidence and adjustments decayed."""
     if type(factor) not in (int, float) or not math.isfinite(factor) or not 0 <= factor <= 1:
         raise MemoryValidationError("memory decay factor must be between zero and one")
     typed_memory = NPCMemory.from_dict(memory)
@@ -291,4 +397,10 @@ def decay_memory(memory, factor=.90):
         for key, value in typed_memory.adjustments.items()
         if abs(value * factor) >= _NEGLIGIBLE_ADJUSTMENT
     }
-    return replace(typed_memory, adjustments=adjustments)
+    players = {
+        name: OpponentStats.from_dict({
+            key: value * factor for key, value in stats.to_dict().items()
+        })
+        for name, stats in typed_memory.players.items()
+    }
+    return replace(typed_memory, players=players, adjustments=adjustments)

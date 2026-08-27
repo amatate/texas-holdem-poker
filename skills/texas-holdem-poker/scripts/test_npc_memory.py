@@ -1,9 +1,13 @@
 import copy
 import json
 import random
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 
 from npc_memory import (
+    MemoryValidationError,
     NPCMemory,
     OpponentStats,
     decay_memory,
@@ -116,6 +120,96 @@ class TestNPCMemory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "amount_added"):
             update_memory(NPCMemory(), [wrong_chip_type], observer="Alice")
 
+    def test_all_public_event_shapes_are_accepted_with_structured_values(self):
+        events = [
+            action_event(1, "You", "raise", amount=30),
+            {
+                "event_id": 2, "type": "street", "hand_count": 1,
+                "street": "flop", "community_cards": ["2s", "3h", "4d"],
+                "pot_total": 60, "next_player": "Alice",
+            },
+            {
+                "event_id": 3, "type": "uncalled_return", "hand_count": 1,
+                "player": "You", "amount": 10, "stack_after": 980,
+                "pot_total": 50,
+            },
+            {
+                "event_id": 4, "type": "showdown_player", "hand_count": 1,
+                "player": "You", "hand_rank_name": "One Pair",
+                "score_repr": "(1, [14, 13, 9])",
+            },
+            {
+                "event_id": 5, "type": "pot_award", "hand_count": 1,
+                "player": "You", "amount": 50, "stack_after": 1030,
+                "pot_total": 0,
+            },
+            {
+                "event_id": 6, "type": "hand_finished", "hand_count": 1,
+                "winners": ["You"], "pot_total": 0,
+            },
+            {
+                "event_id": 7, "type": "elimination", "hand_count": 1,
+                "player": "Bob",
+            },
+            {
+                "event_id": 8, "type": "tournament_finished", "hand_count": 1,
+                "winner": "You",
+            },
+        ]
+
+        memory = update_memory(NPCMemory(), events, observer="Alice")
+
+        self.assertEqual(memory.players["You"].revealed_showdowns, 1)
+
+    def test_public_event_value_types_and_enums_fail_as_memory_validation_errors(self):
+        invalid_events = []
+        for key, value in (
+            ("player", {"name": "You"}),
+            ("street", "moon"),
+            ("street", []),
+            ("action", "teleport"),
+            ("action", {}),
+            ("next_player", ["Alice"]),
+            ("event_id", True),
+            ("amount_added", False),
+        ):
+            event = action_event(1, "You", "raise", amount=30)
+            event[key] = value
+            invalid_events.append(event)
+        invalid_events.extend([
+            {
+                "event_id": 1, "type": [], "hand_count": 1,
+            },
+            {
+                "event_id": 1, "type": "showdown_player", "hand_count": 1,
+                "player": "You", "hand_rank_name": "Laser Flush",
+                "score_repr": "(9, [])",
+            },
+            {
+                "event_id": 1, "type": "showdown_player", "hand_count": 1,
+                "player": "You", "hand_rank_name": "One Pair",
+                "score_repr": [1, 14],
+            },
+            {
+                "event_id": 1, "type": "street", "hand_count": 1,
+                "street": "flop", "community_cards": {"As": True},
+                "pot_total": 30, "next_player": None,
+            },
+            {
+                "event_id": 1, "type": "hand_finished", "hand_count": 1,
+                "winners": "You", "pot_total": 0,
+            },
+            {
+                "event_id": 1, "type": "tournament_finished", "hand_count": 1,
+                "winner": {"name": "You"},
+            },
+        ])
+
+        for event in invalid_events:
+            with self.subTest(event=event):
+                with self.assertRaises(MemoryValidationError):
+                    update_memory(NPCMemory(), [event], observer="Alice")
+
     def test_memory_round_trips_json_and_empty_dict_migrates(self):
         memory = NPCMemory(
             players={"You": OpponentStats(preflop_raise_opportunities=4, preflop_raises=2)},
@@ -166,6 +260,34 @@ class TestNPCMemory(unittest.TestCase):
         self.assertNotIn("preflop_reraise", decayed.adjustments)
         self.assertEqual(original.adjustments["pressure_resistance"], -.10)
 
+    def test_repeated_hands_without_new_signal_decay_evidence_toward_priors(self):
+        signal_events = [
+            action_event(1, "You", "raise", amount=80),
+            action_event(2, "Bob", "fold"),
+        ]
+        memory = decay_memory(
+            update_memory(NPCMemory(), signal_events, observer="Alice")
+        )
+        magnitudes = [abs(memory.adjustments["weak_hand_pressure"])]
+        opportunities = [memory.players["Bob"].fold_to_bet_opportunities]
+
+        for _ in range(4):
+            memory = decay_memory(update_memory(memory, [], observer="Alice"))
+            magnitudes.append(abs(memory.adjustments["weak_hand_pressure"]))
+            opportunities.append(memory.players["Bob"].fold_to_bet_opportunities)
+
+        self.assertTrue(all(
+            later < earlier for earlier, later in zip(magnitudes, magnitudes[1:])
+        ))
+        self.assertTrue(all(
+            later < earlier
+            for earlier, later in zip(opportunities, opportunities[1:])
+        ))
+        self.assertGreaterEqual(
+            memory.players["Bob"].fold_to_bet_opportunities,
+            memory.players["Bob"].folds_to_bet,
+        )
+
     def test_action_weights_use_bounded_effective_values_without_mutating_profile(self):
         profile = generate_profiles(["Alice"], seed=502)["Alice"]
         before = profile.to_dict()
@@ -180,8 +302,92 @@ class TestNPCMemory(unittest.TestCase):
         self.assertGreater(adapted["raise"], baseline["raise"])
         self.assertEqual(profile.to_dict(), before)
 
+    def test_bounded_aggressive_amount_signal_increases_pressure_resistance_behavior(self):
+        profile = generate_profiles(["Alice"], seed=506)["Alice"]
+        observation = replace(
+            weak_flop_observation(),
+            legal=LegalActions(
+                actions=("fold", "call", "raise", "all_in"),
+                to_call=30,
+                min_raise_to=80,
+                max_raise_to=800,
+                pot_total=120,
+            ),
+        )
+        small = update_memory(
+            NPCMemory(), [action_event(1, "You", "raise", amount=10)],
+            observer="Alice",
+        )
+        large = update_memory(
+            NPCMemory(), [action_event(1, "You", "raise", amount=900)],
+            observer="Alice",
+        )
+
+        small_weights = action_weights(observation, profile, small)
+        large_weights = action_weights(observation, profile, large)
+
+        self.assertGreater(large_weights["call"], small_weights["call"])
+        effective = effective_parameter(
+            profile.pressure_resistance,
+            "pressure_resistance",
+            large,
+            profile.adaptation_rate,
+        )
+        self.assertLessEqual(effective, profile.pressure_resistance * 1.15)
+
+    def test_revealed_showdown_strength_changes_weak_pressure_behavior(self):
+        profile = generate_profiles(["Alice"], seed=507)["Alice"]
+        weak_events = []
+        strong_events = []
+        for event_id in range(1, 5):
+            base = {
+                "event_id": event_id,
+                "type": "showdown_player",
+                "hand_count": 1,
+                "player": "You",
+                "score_repr": "public rank",
+            }
+            weak_events.append({**base, "hand_rank_name": "High Card"})
+            strong_events.append({**base, "hand_rank_name": "Straight"})
+        weak_showdowns = update_memory(
+            NPCMemory(), weak_events, observer="Alice"
+        )
+        strong_showdowns = update_memory(
+            NPCMemory(), strong_events, observer="Alice"
+        )
+
+        weak_weights = action_weights(
+            weak_flop_observation(), profile, weak_showdowns
+        )
+        strong_weights = action_weights(
+            weak_flop_observation(), profile, strong_showdowns
+        )
+
+        self.assertGreater(weak_weights["raise"], strong_weights["raise"])
+        self.assertEqual(weak_showdowns.players["You"].revealed_showdowns, 4)
+        self.assertEqual(strong_showdowns.players["You"].strong_showdowns, 4)
+
 
 class TestNPCMemoryEngineIntegration(unittest.TestCase):
+    def test_processed_marker_survives_reload_and_prevents_duplicate_learning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "game.json"
+            engine = PokerEngine(state_path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=508, dealer_button=1)
+            while engine.state["round"] != "finished":
+                engine.process_action(engine.get_current_player_name(), "fold")
+            learned_once = copy.deepcopy(engine.player_by_name("Alice")["memory"])
+
+            reloaded = PokerEngine(state_path)
+            reloaded.load_state()
+            self.assertEqual(reloaded.player_by_name("Alice")["memory"], learned_once)
+            reloaded.start_next_hand()
+
+            self.assertEqual(reloaded.player_by_name("Alice")["memory"], learned_once)
+            self.assertEqual(
+                NPCMemory.from_dict(learned_once).last_processed_hand, 1
+            )
+
     def test_direct_showdown_completion_updates_memories_before_next_hand(self):
         engine = PokerEngine()
         engine.init_game(["You", "Alice", "Bob"], rng_seed=505, dealer_button=1)
@@ -220,7 +426,10 @@ class TestNPCMemoryEngineIntegration(unittest.TestCase):
             self.assertEqual(
                 set(memory.players), {other for other in ("You", "Alice", "Bob") if other != name}
             )
-            self.assertTrue(all(stats.revealed_showdowns == 1 for stats in memory.players.values()))
+            self.assertTrue(all(
+                abs(stats.revealed_showdowns - .9) < 1e-9
+                for stats in memory.players.values()
+            ))
 
     def test_completed_hand_updates_each_npc_from_public_opponents_exactly_once(self):
         engine = PokerEngine()
