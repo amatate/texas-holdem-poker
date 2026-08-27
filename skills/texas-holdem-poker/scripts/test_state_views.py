@@ -1,8 +1,13 @@
 import copy
 import io
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 
 from poker_engine import PokerEngine
 from state_views import debug_view, npc_view, player_view, public_view
@@ -56,7 +61,9 @@ class TestStateViews(unittest.TestCase):
             self.assertNotIn(json.dumps(cards), rendered)
 
     def test_showdown_reveals_only_non_folded_guarded_participants(self):
-        self.engine.state.update(round="finished", finish_reason="showdown")
+        self.engine.state.update(
+            round="finished", finish_reason="showdown", current_player=-1
+        )
         self.engine.player_by_name("Bob")["folded"] = True
         self.engine.state["showdown_results"] = [
             {
@@ -77,6 +84,48 @@ class TestStateViews(unittest.TestCase):
         self.assertNotIn("hole_cards", players["Bob"])
         self.assertEqual(
             [row["name"] for row in view["showdown_results"]], ["You", "Alice"]
+        )
+
+    def test_active_round_ignores_stale_showdown_results(self):
+        self.engine.state["finish_reason"] = "showdown"
+        self.engine.state["showdown_results"] = [
+            {
+                "name": player["name"],
+                "hole_cards": list(player["hole_cards"]),
+                "hand_rank_name": "High Card",
+                "won_chips": 0,
+                "score_repr": "(0, [14])",
+            }
+            for player in self.engine.state["players"]
+        ]
+
+        public = public_view(self.engine.state)
+        player = player_view(self.engine.state, "You")
+
+        self.assertEqual(self.engine.state["round"], "preflop")
+        self.assertNotEqual(self.engine.state["current_player"], -1)
+        self.assertNotIn("showdown_results", public)
+        self.assertTrue(all("hole_cards" not in row for row in public["players"]))
+        visible = {row["name"]: row.get("hole_cards") for row in player["players"]}
+        self.assertEqual(visible["You"], self.engine.player_by_name("You")["hole_cards"])
+        self.assertIsNone(visible["Alice"])
+        self.assertIsNone(visible["Bob"])
+
+    def test_showdown_reveal_requires_no_current_actor(self):
+        self.engine.state.update(round="finished", finish_reason="showdown")
+        self.engine.state["showdown_results"] = [
+            {
+                "name": "Alice",
+                "hole_cards": list(self.engine.player_by_name("Alice")["hole_cards"]),
+            }
+        ]
+
+        view = public_view(self.engine.state)
+
+        self.assertEqual(self.engine.get_current_player_name(), "Alice")
+        self.assertNotIn("showdown_results", view)
+        self.assertNotIn(
+            "hole_cards", next(row for row in view["players"] if row["name"] == "Alice")
         )
 
     def test_public_payload_excludes_raw_and_private_strategy_fields(self):
@@ -222,6 +271,54 @@ class TestStateViews(unittest.TestCase):
         debug = json.loads(output.getvalue())
         self.assertEqual(set(debug), {"debug"})
         self.assertEqual(debug["debug"]["deck"], self.engine.state["deck"])
+
+    def test_cli_player_named_debug_does_not_enable_debug_projection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=state_path)
+            engine.init_game(["You", "--debug", "Bob"], rng_seed=31)
+            self.assertEqual(engine.get_current_player_name(), "--debug")
+
+            environment = dict(os.environ)
+            environment["POKER_STATE_FILE"] = str(state_path)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("poker_engine.py")),
+                    "action",
+                    "--player",
+                    "--debug",
+                    "--type",
+                    "fold",
+                ],
+                capture_output=True,
+                check=False,
+                env=environment,
+                text=True,
+            )
+            explicit_debug_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("poker_engine.py")),
+                    "show",
+                    "--debug",
+                ],
+                capture_output=True,
+                check=False,
+                env=environment,
+                text=True,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        payload = json.loads(result.stdout)
+        rendered = json.dumps(payload)
+        self.assertEqual(set(payload), {"public"})
+        self.assertNotIn("debug", payload)
+        self.assertNotIn("deck", rendered)
+        self.assertNotIn("players_hole_cards", rendered)
+        self.assertNotIn("hand_summaries", rendered)
+        self.assertEqual(explicit_debug_result.returncode, 0)
+        self.assertEqual(set(json.loads(explicit_debug_result.stdout)), {"debug"})
 
 
 if __name__ == "__main__":

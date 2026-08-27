@@ -80,7 +80,11 @@ def _public_events(state):
 
 
 def _guarded_showdown_results(state):
-    if state.get("finish_reason") != "showdown":
+    if (
+        state.get("finish_reason") != "showdown"
+        or state.get("round") not in ("finished", "showdown")
+        or state.get("current_player") != -1
+    ):
         return []
 
     participants = {

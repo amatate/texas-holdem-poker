@@ -53,6 +53,27 @@ RANK_VALUES = {
 SMALL_BLIND = 5
 BIG_BLIND = 10
 
+CLI_VALUE_OPTIONS = {
+    "--amount",
+    "--player",
+    "--players",
+    "--seed",
+    "--type",
+}
+
+
+def has_unconsumed_cli_flag(argv, flag):
+    index = 2
+    while index < len(argv):
+        token = argv[index]
+        if token in CLI_VALUE_OPTIONS and index + 1 < len(argv):
+            index += 2
+            continue
+        if token == flag:
+            return True
+        index += 1
+    return False
+
 
 def legal_actions_for_state(state, player_name):
     try:
@@ -1162,7 +1183,7 @@ def main():
         sys.exit(1)
 
     cmd = sys.argv[1]
-    debug = "--debug" in sys.argv
+    debug = has_unconsumed_cli_flag(sys.argv, "--debug")
 
     try:
         if cmd == "init":
