@@ -59,3 +59,54 @@ class TestSchemaV2(unittest.TestCase):
         public_state = json.loads(output.getvalue())["public"]
         self.assertEqual([p["name"] for p in public_state["players"]], ["You", "Alice"])
         self.assertEqual(sum(p["chips"] + p["current_bet"] for p in engine.state["players"]), 2000)
+
+
+class TestPersistenceAndHistory(unittest.TestCase):
+    def test_action_appends_complete_public_event(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=3)
+        actor = engine.get_current_player_name()
+        engine.process_action(actor, "call")
+        event = engine.state["event_log"][-1]
+        self.assertEqual(event["event_id"], 1)
+        self.assertEqual(event["type"], "action")
+        self.assertEqual(event["hand_count"], 1)
+        self.assertEqual(event["player"], actor)
+        self.assertIn("street", event)
+        self.assertIn("amount_added", event)
+        self.assertIn("street_total", event)
+        self.assertIn("stack_after", event)
+        self.assertIn("pot_total", event)
+        self.assertIn("next_player", event)
+
+    def test_invalid_saved_transition_keeps_original_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=4)
+            engine.save_state()
+            before = path.read_bytes()
+            with self.assertRaises(ValueError):
+                engine.apply_and_save(lambda state: state["players"][0].update(chips=-1))
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_invariant_rejects_duplicate_cards(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=5)
+        engine.state["players"][1]["hole_cards"][0] = engine.state["players"][0]["hole_cards"][0]
+        with self.assertRaisesRegex(ValueError, "duplicate card"):
+            engine.validate_invariants()
+
+    def test_next_hand_archives_completed_hand_before_dealing(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=6)
+        starting_stacks = dict(engine.state["hand_start_stacks"])
+        engine.process_action(engine.get_current_player_name(), "fold")
+        engine.process_action(engine.get_current_player_name(), "fold")
+        self.assertEqual(engine.state["round"], "finished")
+
+        engine.start_next_hand()
+
+        summary = engine.state["hand_summaries"][-1]
+        self.assertEqual(summary["hand_count"], 1)
+        self.assertEqual(summary["start_stacks"], starting_stacks)

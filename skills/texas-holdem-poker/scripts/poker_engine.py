@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+import copy
 import json
 import os
 import random
 import sys
+import tempfile
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
@@ -14,6 +16,20 @@ DEFAULT_SESSION_PREFERENCES = {
     "auto_next_hand": True,
     "continue_after_fold": True,
     "show_stacks_after_hand": True,
+}
+
+PUBLIC_EVENT_FIELDS = {
+    "action": {
+        "street", "player", "action", "amount_added", "street_total",
+        "stack_after", "pot_total", "next_player",
+    },
+    "street": {"street", "community_cards", "pot_total", "next_player"},
+    "uncalled_return": {"player", "amount", "stack_after", "pot_total"},
+    "showdown_player": {"player", "hole_cards", "hand_rank_name", "score_repr"},
+    "pot_award": {"player", "amount", "stack_after", "pot_total"},
+    "hand_finished": {"winners", "pot_total"},
+    "elimination": {"player"},
+    "tournament_finished": {"winner"},
 }
 
 # Card representation: Rank (2-A), Suit (s, h, d, c)
@@ -173,6 +189,7 @@ class PokerEngine:
         state.setdefault("rng_seed", 0)
         state.setdefault("event_log", [])
         state.setdefault("hand_summaries", [])
+        state.setdefault("hand_start_stacks", {})
         state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
         state["initial_total_chips"] = state.get(
             "initial_total_chips",
@@ -190,8 +207,127 @@ class PokerEngine:
             self.state = {}
 
     def save_state(self):
-        with self.state_file.open("w") as f:
-            json.dump(self.state, f, indent=2)
+        self.save_state_atomic(self.state)
+
+    def save_state_atomic(self, state=None):
+        state = self.state if state is None else state
+        directory = self.state_file.parent
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, delete=False
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                json.dump(state, temporary_file, indent=2)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, self.state_file)
+        except Exception:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            raise
+
+    def apply_and_save(self, transition):
+        original = self.state
+        candidate = copy.deepcopy(original)
+        self.state = candidate
+        try:
+            result = transition(candidate)
+            self.validate_invariants(candidate, previous_state=original)
+            self.save_state_atomic(candidate)
+            return result
+        except Exception:
+            self.state = original
+            raise
+
+    def pot_total(self, state=None):
+        state = self.state if state is None else state
+        return state.get("pot", 0) + sum(
+            player.get("current_bet", 0) for player in state.get("players", [])
+        )
+
+    def append_event(self, event_type="action", *, state=None, **fields):
+        state = self.state if state is None else state
+        if event_type not in PUBLIC_EVENT_FIELDS:
+            raise ValueError(f"unsupported public event type: {event_type}")
+
+        unexpected = set(fields) - PUBLIC_EVENT_FIELDS[event_type]
+        if unexpected:
+            raise ValueError(
+                f"private or unsupported fields for {event_type}: {sorted(unexpected)}"
+            )
+
+        event_ids = [event.get("event_id", 0) for event in state.get("event_log", [])]
+        event = {
+            "event_id": max(event_ids, default=0) + 1,
+            "type": event_type,
+            "hand_count": state.get("hand_count", 0),
+        }
+        event.update(fields)
+        state.setdefault("event_log", []).append(event)
+        return event
+
+    def validate_invariants(self, state=None, previous_state=None):
+        state = self.state if state is None else state
+        players = state.get("players", [])
+        total_chips = sum(player.get("chips", 0) for player in players)
+        total_bets = sum(player.get("current_bet", 0) for player in players)
+        if total_chips + total_bets + state.get("pot", 0) != state.get("initial_total_chips", 0):
+            raise ValueError("chip conservation invariant failed")
+
+        for player in players:
+            for field in ("chips", "current_bet", "total_bet_in_hand"):
+                if player.get(field, 0) < 0:
+                    raise ValueError(f"negative {field} for {player.get('name', 'player')}")
+
+        dealt_cards = [
+            card for player in players for card in player.get("hole_cards", [])
+        ] + list(state.get("community_cards", []))
+        if len(dealt_cards) != len(set(dealt_cards)):
+            raise ValueError("duplicate card in dealt cards")
+
+        if previous_state is not None and state.get("round") == previous_state.get("round"):
+            if state.get("current_round_highest_bet", 0) < previous_state.get(
+                "current_round_highest_bet", 0
+            ):
+                raise ValueError("current round highest bet cannot decrease")
+
+        current_player = state.get("current_player", -1)
+        if state.get("round") in ("finished", "showdown"):
+            if current_player != -1:
+                raise ValueError("completed hand cannot have a current actor")
+        elif not isinstance(current_player, int) or not 0 <= current_player < len(players):
+            raise ValueError("active hand has no valid current actor")
+        elif players[current_player].get("folded") or players[current_player].get("all_in") or players[current_player].get("eliminated"):
+            raise ValueError("current actor is not eligible to act")
+
+        previous_event_id = 0
+        for event in state.get("event_log", []):
+            event_type = event.get("type")
+            if event_type not in PUBLIC_EVENT_FIELDS:
+                raise ValueError("unsupported public event type")
+            if event.get("event_id", 0) <= previous_event_id:
+                raise ValueError("event ids must be monotonic")
+            if set(event) - {"event_id", "type", "hand_count"} - PUBLIC_EVENT_FIELDS[event_type]:
+                raise ValueError("event contains private fields")
+            previous_event_id = event["event_id"]
+
+    def archive_hand_summary(self, state=None):
+        state = self.state if state is None else state
+        hand_count = state.get("hand_count", 0)
+        if hand_count == 0 or state.get("round") not in ("finished", "showdown"):
+            return
+        summaries = state.setdefault("hand_summaries", [])
+        if summaries and summaries[-1].get("hand_count") == hand_count:
+            return
+        summaries.append({
+            "hand_count": hand_count,
+            "start_stacks": copy.deepcopy(state.get("hand_start_stacks", {})),
+            "final_stacks": {player["name"]: player["chips"] for player in state["players"]},
+            "community_cards": list(state.get("community_cards", [])),
+            "showdown_results": copy.deepcopy(state.get("showdown_results", [])),
+            "last_action_desc": state.get("last_action_desc", ""),
+        })
 
     def print_state_json(self):
         # Prepare public and private states
@@ -269,11 +405,12 @@ class PokerEngine:
         }
         print(json.dumps(output, indent=2, ensure_ascii=False))
 
-    def get_current_player_name(self):
-        curr_idx = self.state.get("current_player")
+    def get_current_player_name(self, state=None):
+        state = self.state if state is None else state
+        curr_idx = state.get("current_player")
         if curr_idx is None or curr_idx == -1:
             return None
-        players = self.state.get("players", [])
+        players = state.get("players", [])
         if 0 <= curr_idx < len(players):
             return players[curr_idx]["name"]
         return None
@@ -303,6 +440,7 @@ class PokerEngine:
             "initial_total_chips": start_chips * len(players),
             "event_log": [],
             "hand_summaries": [],
+            "hand_start_stacks": {},
             "session_preferences": dict(DEFAULT_SESSION_PREFERENCES),
             "hand_count": 0,
             "dealer_button": rng.randint(0, len(players) - 1),
@@ -318,7 +456,11 @@ class PokerEngine:
         self.start_next_hand()
 
     def start_next_hand(self):
+        return self.apply_and_save(lambda _state: self._start_next_hand())
+
+    def _start_next_hand(self):
         players = self.state["players"]
+        self.archive_hand_summary()
         self.state.pop("showdown_results", None)
         
         # Check if players are eliminated
@@ -346,7 +488,6 @@ class PokerEngine:
             winner_str = winners[0] if winners else "No one"
             self.state["last_action_desc"] = f"Game Over! {winner_str} wins the tournament!"
             self.state["current_player"] = -1
-            self.save_state()
             return
 
         # Advance dealer button
@@ -360,6 +501,9 @@ class PokerEngine:
         deck = [f"{r}{s}" for r in RANKS for s in SUITS]
         self._rng.shuffle(deck)
         self.state["deck"] = deck
+        self.state["hand_start_stacks"] = {
+            player["name"]: player["chips"] for player in players
+        }
         
         # Deal hole cards
         for p in players:
@@ -413,7 +557,6 @@ class PokerEngine:
             
         # Check if pre-flop betting is already settled (e.g. if everyone is all-in)
         self.check_betting_round_settled()
-        self.save_state()
 
     def find_next_active_player(self, start_idx):
         players = self.state["players"]
@@ -427,6 +570,11 @@ class PokerEngine:
         return start_idx
 
     def process_action(self, player_name, action_type, amount=0):
+        return self.apply_and_save(
+            lambda _state: self._process_action(player_name, action_type, amount)
+        )
+
+    def _process_action(self, player_name, action_type, amount=0):
         players = self.state["players"]
         curr_idx = self.state["current_player"]
         
@@ -440,6 +588,8 @@ class PokerEngine:
         highest_bet = self.state["current_round_highest_bet"]
         call_needed = highest_bet - curr_player["current_bet"]
         action_desc = ""
+        amount_added = 0
+        action_street = self.state["round"]
 
         if action_type == "fold":
             curr_player["folded"] = True
@@ -455,6 +605,7 @@ class PokerEngine:
             
         elif action_type == "call":
             call_amt = min(call_needed, curr_player["chips"])
+            amount_added = call_amt
             curr_player["chips"] -= call_amt
             curr_player["current_bet"] += call_amt
             curr_player["total_bet_in_hand"] += call_amt
@@ -481,6 +632,7 @@ class PokerEngine:
                 raise_added = curr_player["chips"]
                 amount = curr_player["current_bet"] + raise_added
 
+            amount_added = raise_added
             curr_player["chips"] -= raise_added
             curr_player["current_bet"] += raise_added
             curr_player["total_bet_in_hand"] += raise_added
@@ -506,6 +658,9 @@ class PokerEngine:
             raise ValueError(f"Unknown action type: {action_type}")
 
         self.state["last_action_desc"] = action_desc
+        street_total = curr_player["current_bet"]
+        stack_after = curr_player["chips"]
+        pot_after_action = self.pot_total()
 
         # Check if hand immediately ends because only one player is left
         active_players = [p for p in players if not p["folded"] and not p["eliminated"]]
@@ -522,14 +677,32 @@ class PokerEngine:
             self.state["round"] = "finished"
             self.state["current_player"] = -1
             self.state["last_action_desc"] += f" Everyone else folded. {winner['name']} wins the pot of {pot}."
-            self.save_state()
+            self.append_event(
+                player=player_name,
+                action=action_type,
+                amount_added=amount_added,
+                street=action_street,
+                street_total=street_total,
+                stack_after=stack_after,
+                pot_total=pot_after_action,
+                next_player=self.get_current_player_name(),
+            )
             return
 
         # Check if betting round is settled
         settled = self.check_betting_round_settled()
         if not settled:
             self.state["current_player"] = self.find_next_active_player(curr_idx)
-        self.save_state()
+        self.append_event(
+            player=player_name,
+            action=action_type,
+            amount_added=amount_added,
+            street=action_street,
+            street_total=street_total,
+            stack_after=stack_after,
+            pot_total=pot_after_action,
+            next_player=self.get_current_player_name(),
+        )
 
     def check_betting_round_settled(self):
         players = self.state["players"]
