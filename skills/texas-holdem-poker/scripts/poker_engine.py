@@ -53,6 +53,40 @@ RANK_VALUES = {
 SMALL_BLIND = 5
 BIG_BLIND = 10
 
+
+def legal_actions_for_state(state, player_name):
+    try:
+        player = next(
+            player for player in state.get("players", [])
+            if player["name"] == player_name
+        )
+    except StopIteration as error:
+        raise ValueError(f"Unknown player: {player_name}") from error
+
+    to_call = max(0, state["current_round_highest_bet"] - player["current_bet"])
+    max_raise_to = player["current_bet"] + player["chips"]
+    min_raise_to = state["current_round_highest_bet"] + state["last_raise_increment"]
+    can_raise = (
+        player_name not in state.get("raise_closed_for", [])
+        and max_raise_to >= min_raise_to
+    )
+    actions = ["fold", "call" if to_call else "check"]
+    if can_raise:
+        actions.append("raise")
+    can_all_in = player["chips"] and (
+        max_raise_to <= state["current_round_highest_bet"]
+        or player_name not in state.get("raise_closed_for", [])
+    )
+    if can_all_in:
+        actions.append("all_in")
+    return {
+        "actions": actions,
+        "to_call": min(to_call, player["chips"]),
+        "min_raise_to": min_raise_to if can_raise else None,
+        "max_raise_to": max_raise_to,
+        "can_raise": can_raise,
+    }
+
 class Card:
     def __init__(self, card_str):
         self.suit = card_str[-1]
@@ -386,81 +420,14 @@ class PokerEngine:
             "last_action_desc": state.get("last_action_desc", ""),
         })
 
-    def print_state_json(self):
-        # Prepare public and private states
-        round_name = self.state.get("round", "finished")
-        players = self.state.get("players", [])
-        community = self.state.get("community_cards", [])
-        
-        # Format players for public display
-        public_players = []
-        for p in players:
-            p_info = {
-                "name": p["name"],
-                "chips": p["chips"],
-                "current_bet": p["current_bet"],
-                "folded": p["folded"],
-                "all_in": p["all_in"],
-                "eliminated": p.get("eliminated", False),
-                "last_action": p.get("last_action", "")
-            }
-            # Folded hands stay private.  Completed showdown cards are guarded by
-            # the explicit finish reason rather than the generic "finished" round.
-            if p["name"] == "You" or self.state.get("finish_reason") == "showdown":
-                p_info["hole_cards"] = p["hole_cards"]
-            public_players.append(p_info)
+    def print_state_json(self, viewer="You", debug=False):
+        from state_views import debug_view, player_view
 
-        public_state = {
-            "hand_count": self.state.get("hand_count", 0),
-            "round": round_name,
-            "community_cards": community,
-            "pot": self.state.get("pot", 0),
-            "current_round_highest_bet": self.state.get("current_round_highest_bet", 0),
-            "dealer_button": self.state.get("dealer_button", 0),
-            "current_player_name": self.get_current_player_name(),
-            "last_action_desc": self.state.get("last_action_desc", ""),
-            "players": public_players
-        }
-
-        # Showdown additions
-        if self.state.get("finish_reason") == "showdown" and "showdown_results" in self.state:
-            public_state["showdown_results"] = self.state["showdown_results"]
-
-        # Calculate current hand rank for all players (only if they are active)
-        players_current_hands = {}
-        for p in players:
-            if not p.get("eliminated", False) and not p.get("folded", False):
-                all_cards = p["hole_cards"] + community
-                if len(all_cards) >= 5:
-                    score = evaluate_7_card_hand(p["hole_cards"], community)
-                    rank_name = get_hand_rank_name(score[0])
-                else:
-                    vals = sorted([Card(c).value for c in p["hole_cards"]], reverse=True)
-                    if len(p["hole_cards"]) == 2 and p["hole_cards"][0][:-1] == p["hole_cards"][1][:-1]:
-                        score = (1, [vals[0]])
-                    else:
-                        score = (0, vals)
-                    rank_name = get_hand_rank_name(score[0])
-                players_current_hands[p["name"]] = {
-                    "hand_rank_name": rank_name,
-                    "score": score
-                }
-            else:
-                players_current_hands[p["name"]] = {
-                    "hand_rank_name": "Folded" if p.get("folded", False) else "Eliminated",
-                    "score": None
-                }
-
-        private_state = {
-            "deck": self.state.get("deck", []),
-            "players_hole_cards": {p["name"]: p["hole_cards"] for p in players},
-            "players_current_hands": players_current_hands
-        }
-
-        output = {
-            "public": public_state,
-            "private": private_state
-        }
+        output = (
+            {"debug": debug_view(self.state)}
+            if debug
+            else {"public": player_view(self.state, viewer)}
+        )
         print(json.dumps(output, indent=2, ensure_ascii=False))
 
     def get_current_player_name(self, state=None):
@@ -481,33 +448,7 @@ class PokerEngine:
         raise ValueError(f"Unknown player: {player_name}")
 
     def legal_actions(self, player_name):
-        player = self.player_by_name(player_name)
-        to_call = max(0, self.state["current_round_highest_bet"] - player["current_bet"])
-        max_raise_to = player["current_bet"] + player["chips"]
-        min_raise_to = (
-            self.state["current_round_highest_bet"]
-            + self.state["last_raise_increment"]
-        )
-        can_raise = (
-            player_name not in self.state.get("raise_closed_for", [])
-            and max_raise_to >= min_raise_to
-        )
-        actions = ["fold", "call" if to_call else "check"]
-        if can_raise:
-            actions.append("raise")
-        can_all_in = player["chips"] and (
-            max_raise_to <= self.state["current_round_highest_bet"]
-            or player_name not in self.state.get("raise_closed_for", [])
-        )
-        if can_all_in:
-            actions.append("all_in")
-        return {
-            "actions": actions,
-            "to_call": min(to_call, player["chips"]),
-            "min_raise_to": min_raise_to if can_raise else None,
-            "max_raise_to": max_raise_to,
-            "can_raise": can_raise,
-        }
+        return legal_actions_for_state(self.state, player_name)
 
     def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
         rng = random.Random(rng_seed)
@@ -1221,6 +1162,7 @@ def main():
         sys.exit(1)
 
     cmd = sys.argv[1]
+    debug = "--debug" in sys.argv
 
     try:
         if cmd == "init":
@@ -1231,7 +1173,7 @@ def main():
                 players_str = sys.argv[idx + 1]
             player_names = [p.strip() for p in players_str.split(",")]
             engine.init_game(player_names)
-            engine.print_state_json()
+            engine.print_state_json(debug=debug)
             
         elif cmd == "action":
             # --player <name> --type <fold/check/call/raise> [--amount <amount>]
@@ -1254,14 +1196,14 @@ def main():
             
             # If the round advanced to finished (or showdown) during process_action, 
             # the state will show the showdown results.
-            engine.print_state_json()
+            engine.print_state_json(debug=debug)
             
         elif cmd == "next_hand":
             engine.start_next_hand()
-            engine.print_state_json()
+            engine.print_state_json(debug=debug)
             
         elif cmd == "show":
-            engine.print_state_json()
+            engine.print_state_json(debug=debug)
             
         else:
             print(f"Unknown command: {cmd}", file=sys.stderr)
