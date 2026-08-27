@@ -51,6 +51,7 @@ EVENT_CHIP_FIELDS = {
 # Card representation: Rank (2-A), Suit (s, h, d, c)
 RANKS = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
 SUITS = 'shdc'
+CANONICAL_CARDS = frozenset(f"{rank}{suit}" for rank in RANKS for suit in SUITS)
 RANK_VALUES = {
     '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8, '9': 9, '10': 10,
     'J': 11, 'Q': 12, 'K': 13, 'A': 14
@@ -262,6 +263,51 @@ class PokerEngine:
         state["rng_counter"] = counter + 1
         return random.Random(int.from_bytes(stream_seed, "big"))
 
+    @staticmethod
+    def _validate_player_names(player_names):
+        seen = set()
+        for name in player_names:
+            if type(name) is not str or not name.strip():
+                raise ValueError("each player must have a non-empty player name")
+            if name in seen:
+                raise ValueError(f"duplicate player name: {name}")
+            seen.add(name)
+
+    @staticmethod
+    def _validate_cards(state):
+        deck = state.get("deck", [])
+        community_cards = state.get("community_cards", [])
+        if type(deck) is not list:
+            raise ValueError("deck must be a list of card codes")
+        if type(community_cards) is not list:
+            raise ValueError("community_cards must be a list of card codes")
+        if len(community_cards) > 5:
+            raise ValueError("a hand may have at most 5 community cards")
+
+        dealt_cards = list(community_cards)
+        for player in state.get("players", []):
+            hole_cards = player.get("hole_cards", [])
+            if type(hole_cards) is not list:
+                raise ValueError("hole_cards must be a list of card codes")
+            if len(hole_cards) > 2:
+                raise ValueError(
+                    f"{player.get('name', 'player')} may have at most 2 hole cards"
+                )
+            dealt_cards.extend(hole_cards)
+
+        all_cards = deck + dealt_cards
+        if len(all_cards) > 52:
+            raise ValueError("state tracks more than 52 cards")
+        for card in all_cards:
+            if type(card) is not str or card not in CANONICAL_CARDS:
+                raise ValueError(f"invalid card code: {card!r}")
+        if len(deck) != len(set(deck)):
+            raise ValueError("duplicate card in deck")
+        if len(dealt_cards) != len(set(dealt_cards)):
+            raise ValueError("duplicate card in dealt cards")
+        if set(deck).intersection(dealt_cards):
+            raise ValueError("deck and dealt cards overlap")
+
     def migrate_state(self, state):
         if state.get("schema_version", 1) > SCHEMA_VERSION:
             raise ValueError("state schema is newer than this engine")
@@ -316,6 +362,10 @@ class PokerEngine:
             ]
             if len(survivors) == 1:
                 state["tournament_winner"] = survivors[0]
+        self._validate_player_names([
+            player.get("name") for player in state.get("players", [])
+        ])
+        self._validate_cards(state)
         state["initial_total_chips"] = state.get(
             "initial_total_chips",
             sum(p.get("chips", 0) + p.get("current_bet", 0) for p in state.get("players", []))
@@ -407,6 +457,8 @@ class PokerEngine:
     def validate_invariants(self, state=None, previous_state=None):
         state = self.state if state is None else state
         players = state.get("players", [])
+        self._validate_player_names([player.get("name") for player in players])
+        self._validate_cards(state)
         for field in (
             "pot", "initial_total_chips", "current_round_highest_bet",
             "last_raise_increment", "rng_seed", "rng_counter",
@@ -436,12 +488,6 @@ class PokerEngine:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 if player.get(field, 0) < 0:
                     raise ValueError(f"negative {field} for {player.get('name', 'player')}")
-
-        dealt_cards = [
-            card for player in players for card in player.get("hole_cards", [])
-        ] + list(state.get("community_cards", []))
-        if len(dealt_cards) != len(set(dealt_cards)):
-            raise ValueError("duplicate card in dealt cards")
 
         if (
             previous_state is not None
@@ -599,6 +645,8 @@ class PokerEngine:
         return {"ok": True, "state": player_view(self.state, player_name)}
 
     def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
+        player_names = list(player_names)
+        self._validate_player_names(player_names)
         actual_seed = (
             random.SystemRandom().getrandbits(128)
             if rng_seed is None else rng_seed

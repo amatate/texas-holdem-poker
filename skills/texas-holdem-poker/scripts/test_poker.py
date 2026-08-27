@@ -182,6 +182,15 @@ class TestPokerEngine(unittest.TestCase):
         self.engine.state["players"][2]["hole_cards"] = ["2c", "2d"] # Bob (One pair potential)
         
         self.engine.state["community_cards"] = ["Qs", "Js", "10s", "3c", "4d"]
+        overridden_cards = {
+            card
+            for player in self.engine.state["players"]
+            for card in player["hole_cards"]
+        } | set(self.engine.state["community_cards"])
+        self.engine.state["deck"] = [
+            card for card in self.engine.state["deck"]
+            if card not in overridden_cards
+        ]
         # Community cards give:
         # You: As Ks Qs Js 10s -> Royal Flush (rank 8, high 14)
         # Alice: Qc Qh Qs Js 10s -> Three of a Kind Queens (rank 3, high 12, kickers 14, 11)

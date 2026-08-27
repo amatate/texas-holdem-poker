@@ -31,6 +31,13 @@ def configure_showdown_state(
             folded=False,
             all_in=invested == 1000,
         )
+    overridden_cards = set(community_cards)
+    for cards in hole_cards.values():
+        overridden_cards.update(cards)
+    engine.state["deck"] = [
+        card for card in engine.state["deck"]
+        if card not in overridden_cards
+    ]
     engine.state["initial_total_chips"] = len(names) * 1000
 
 
@@ -304,6 +311,132 @@ class TestPersistenceAndHistory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate card"):
             engine.validate_invariants()
 
+
+class TestIdentityAndCardInvariants(unittest.TestCase):
+    def test_init_rejects_empty_player_name_without_changing_state(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=71)
+        before = copy.deepcopy(engine.state)
+
+        with self.assertRaisesRegex(ValueError, "non-empty player name"):
+            engine.init_game(["You", "   "], rng_seed=72)
+
+        self.assertEqual(engine.state, before)
+
+    def test_init_rejects_duplicate_player_name_without_changing_state(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=73)
+        before = copy.deepcopy(engine.state)
+
+        with self.assertRaisesRegex(ValueError, "duplicate player name"):
+            engine.init_game(["You", "You"], rng_seed=74)
+
+        self.assertEqual(engine.state, before)
+
+    def test_load_rejects_empty_or_duplicate_migrated_player_names(self):
+        invalid_name_sets = (["You", ""], ["You", "You"])
+        with tempfile.TemporaryDirectory() as directory:
+            for index, names in enumerate(invalid_name_sets):
+                with self.subTest(names=names):
+                    path = Path(directory) / f"invalid-{index}.json"
+                    path.write_text(json.dumps({
+                        "players": [
+                            {"name": name, "chips": 1000} for name in names
+                        ],
+                        "pot": 0,
+                        "hand_count": 0,
+                    }), encoding="utf-8")
+                    engine = PokerEngine(state_file=path)
+
+                    with self.assertRaisesRegex(
+                        ValueError, "player name|duplicate player name"
+                    ):
+                        engine.load_state()
+
+    def test_invariant_rejects_duplicate_player_names(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=75)
+        engine.state["players"][1]["name"] = "You"
+
+        with self.assertRaisesRegex(ValueError, "duplicate player name"):
+            engine.validate_invariants()
+
+    def test_invariant_rejects_noncanonical_card_code(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=76)
+        engine.state["deck"][0] = "1s"
+
+        with self.assertRaisesRegex(ValueError, "invalid card code"):
+            engine.validate_invariants()
+
+    def test_invariant_rejects_duplicate_card_inside_deck(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=77)
+        engine.state["deck"][1] = engine.state["deck"][0]
+
+        with self.assertRaisesRegex(ValueError, "duplicate card in deck"):
+            engine.validate_invariants()
+
+    def test_invariant_rejects_deck_and_dealt_overlap(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=78)
+        engine.state["deck"][0] = engine.state["players"][0]["hole_cards"][0]
+
+        with self.assertRaisesRegex(ValueError, "deck and dealt cards overlap"):
+            engine.validate_invariants()
+
+    def test_invariant_rejects_more_than_two_hole_cards(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=79)
+        engine.state["players"][0]["hole_cards"].append(engine.state["deck"].pop())
+
+        with self.assertRaisesRegex(ValueError, "at most 2 hole cards"):
+            engine.validate_invariants()
+
+    def test_invariant_rejects_more_than_five_community_cards(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=80)
+        for _ in range(6):
+            engine.state["community_cards"].append(engine.state["deck"].pop())
+
+        with self.assertRaisesRegex(ValueError, "at most 5 community cards"):
+            engine.validate_invariants()
+
+    def test_invariant_rejects_more_than_fifty_two_tracked_cards(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=81)
+        engine.state["deck"] = [
+            f"{rank}{suit}"
+            for rank in ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
+            for suit in "shdc"
+        ] + ["As"]
+        for player in engine.state["players"]:
+            player["hole_cards"] = []
+
+        with self.assertRaisesRegex(ValueError, "more than 52 cards"):
+            engine.validate_invariants()
+
+    def test_load_rejects_corrupt_card_overlap_during_migration(self):
+        old = {
+            "players": [
+                {"name": "You", "chips": 1000, "hole_cards": ["As"]},
+                {"name": "Alice", "chips": 1000},
+            ],
+            "deck": ["As", "Kh"],
+            "community_cards": [],
+            "pot": 0,
+            "hand_count": 0,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corrupt-cards.json"
+            path.write_text(json.dumps(old), encoding="utf-8")
+            engine = PokerEngine(state_file=path)
+
+            with self.assertRaisesRegex(ValueError, "deck and dealt cards overlap"):
+                engine.load_state()
+
+
+class TestPersistenceAndHistoryContinued(unittest.TestCase):
     def test_next_hand_archives_completed_hand_before_dealing(self):
         engine = PokerEngine()
         engine.init_game(["You", "Alice", "Bob"], rng_seed=6)
