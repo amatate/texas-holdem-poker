@@ -50,6 +50,8 @@ RANK_VALUES = {
     '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7, '8': 8, '9': 9, '10': 10,
     'J': 11, 'Q': 12, 'K': 13, 'A': 14
 }
+SMALL_BLIND = 5
+BIG_BLIND = 10
 
 class Card:
     def __init__(self, card_str):
@@ -490,9 +492,13 @@ class PokerEngine:
             "can_raise": can_raise,
         }
 
-    def init_game(self, player_names, start_chips=1000, rng_seed=None):
+    def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
         rng = random.Random(rng_seed)
         self._rng = rng
+        if dealer_button is not None:
+            self._require_integer(dealer_button, "dealer_button")
+            if not 0 <= dealer_button < len(player_names):
+                raise ValueError("dealer_button must name a player seat")
         players = []
         for name in player_names:
             players.append({
@@ -518,7 +524,12 @@ class PokerEngine:
             "hand_start_stacks": {},
             "session_preferences": dict(DEFAULT_SESSION_PREFERENCES),
             "hand_count": 0,
-            "dealer_button": rng.randint(0, len(players) - 1),
+            # start_next_hand advances the button before a hand. Preserve the
+            # existing seeded path, while an injected seat is made the dealer.
+            "dealer_button": (
+                rng.randint(0, len(players) - 1)
+                if dealer_button is None else (dealer_button - 1) % len(players)
+            ),
             "players": players,
             "deck": [],
             "community_cards": [],
@@ -566,12 +577,8 @@ class PokerEngine:
             self.state["current_player"] = -1
             return
 
-        # Advance dealer button
-        num_players = len(players)
-        while True:
-            self.state["dealer_button"] = (self.state["dealer_button"] + 1) % num_players
-            if not players[self.state["dealer_button"]]["eliminated"]:
-                break
+        # Advance the button to the next seat that remains in the tournament.
+        self.state["dealer_button"] = self.next_live_index(self.state["dealer_button"])
         
         # Prepare deck
         deck = [f"{r}{s}" for r in RANKS for s in SUITS]
@@ -592,13 +599,11 @@ class PokerEngine:
         self.state["round"] = "preflop"
         
         # Post Blinds
-        sb_amt = 5
-        bb_amt = 10
-        
-        # Find SB player (first active player to the left of button)
-        sb_idx = self.find_next_active_player(self.state["dealer_button"])
-        # Find BB player (first active player to the left of SB)
-        bb_idx = self.find_next_active_player(sb_idx)
+        sb_amt = SMALL_BLIND
+        bb_amt = BIG_BLIND
+        sb_idx, bb_idx, preflop_first, _postflop_first = self.position_indices()
+        self.state["small_blind_index"] = sb_idx
+        self.state["big_blind_index"] = bb_idx
         
         # SB Post
         sb_player = players[sb_idx]
@@ -621,11 +626,12 @@ class PokerEngine:
             bb_player["all_in"] = True
 
         self.state["current_round_highest_bet"] = max(sb_post, bb_post)
-        self.state["last_raise_increment"] = 10
+        self.state["last_raise_increment"] = BIG_BLIND
         self.state["raise_closed_for"] = []
         
-        # In preflop, action starts left of Big Blind
-        self.state["current_player"] = self.find_next_active_player(bb_idx)
+        # In preflop, action starts left of the Big Blind (or the button
+        # itself in heads-up play).  Skip a blind that is already all-in.
+        self.state["current_player"] = self.first_eligible_index(preflop_first)
         self.state["last_action_desc"] = f"Hand #{self.state['hand_count']} started. Blinds posted: SB {sb_player['name']} ({sb_post}), BB {bb_player['name']} ({bb_post})."
         
         # Reset other players' has_acted flags (SB and BB haven't fully acted yet)
@@ -635,16 +641,69 @@ class PokerEngine:
         # Check if pre-flop betting is already settled (e.g. if everyone is all-in)
         self.check_betting_round_settled()
 
-    def find_next_active_player(self, start_idx):
+    def live_player_indices(self):
+        return [
+            index for index, player in enumerate(self.state["players"])
+            if not player.get("eliminated", False)
+        ]
+
+    def next_live_index(self, start_idx):
         players = self.state["players"]
         num_players = len(players)
+        if not self.live_player_indices():
+            return -1
         idx = (start_idx + 1) % num_players
         for _ in range(num_players):
             p = players[idx]
-            if not p["eliminated"] and not p["folded"] and not p["all_in"]:
+            if not p["eliminated"]:
                 return idx
             idx = (idx + 1) % num_players
-        return start_idx
+        return -1
+
+    def position_indices(self):
+        live = self.live_player_indices()
+        if len(live) < 2:
+            return -1, -1, -1, -1
+
+        button = self.state["dealer_button"]
+        if button not in live:
+            button = self.next_live_index(button)
+
+        if len(live) == 2:
+            small_blind = button
+            big_blind = self.next_live_index(button)
+            preflop_first = button
+            postflop_first = big_blind
+        else:
+            small_blind = self.next_live_index(button)
+            big_blind = self.next_live_index(small_blind)
+            preflop_first = self.next_live_index(big_blind)
+            postflop_first = small_blind
+        return small_blind, big_blind, preflop_first, postflop_first
+
+    @staticmethod
+    def can_act(player):
+        return not (
+            player.get("eliminated", False)
+            or player.get("folded", False)
+            or player.get("all_in", False)
+        )
+
+    def first_eligible_index(self, start_idx):
+        if start_idx == -1:
+            return -1
+        players = self.state["players"]
+        idx = start_idx
+        for _ in range(len(players)):
+            if not players[idx].get("eliminated", False) and self.can_act(players[idx]):
+                return idx
+            idx = self.next_live_index(idx)
+            if idx == -1:
+                return -1
+        return -1
+
+    def find_next_active_player(self, start_idx):
+        return self.first_eligible_index(self.next_live_index(start_idx))
 
     def process_action(self, player_name, action_type, amount=0):
         return self.apply_and_save(
@@ -810,7 +869,8 @@ class PokerEngine:
             return
 
         # Check if betting round is settled
-        settled = self.check_betting_round_settled()
+        deferred_street_events = []
+        settled = self.check_betting_round_settled(deferred_street_events)
         if not settled:
             self.state["current_player"] = self.find_next_active_player(curr_idx)
         self.append_event(
@@ -823,125 +883,86 @@ class PokerEngine:
             pot_total=pot_after_action,
             next_player=self.get_current_player_name(),
         )
+        for street_event in deferred_street_events:
+            self.append_event("street", **street_event)
 
-    def check_betting_round_settled(self):
-        players = self.state["players"]
-        highest_bet = self.state["current_round_highest_bet"]
-        
-        # Betting round is settled if:
-        # 1. All active (non-folded, non-allin) players have acted.
-        # 2. All active, non-allin players have current_bet == highest_bet.
-        deciding_players = [p for p in players if not p["folded"] and not p["eliminated"] and not p["all_in"]]
-        
-        settled = True
-        for p in deciding_players:
-            if not p["has_acted"] or p["current_bet"] != highest_bet:
-                settled = False
-                break
-
-        # Special case: if there are 0 or 1 players left who can make decisions, and everyone else is folded or all-in,
-        # then no more betting can happen in this round.
-        if len(deciding_players) < 2:
-            # Check if there is still a mismatch in bets between the one deciding player and all-in players
-            # Actually, if the deciding player has acted or matches the current bet, or there's no more bets to resolve:
-            # Let's see: if everyone who can act has acted, we can settle the round.
-            if len(deciding_players) == 1:
-                # The single active player must have acted and matched the highest bet (or checked)
-                p = deciding_players[0]
-                if not p["has_acted"] or p["current_bet"] < highest_bet:
-                    settled = False
-
-        if settled:
-            # Settle bets into the pot
-            round_contrib = sum(p["current_bet"] for p in players)
-            self.state["pot"] += round_contrib
-            for p in players:
-                p["current_bet"] = 0
-                p["has_acted"] = False
-            self.state["current_round_highest_bet"] = 0
-            self.state["last_raise_increment"] = 10
-            self.state["raise_closed_for"] = []
-            
-            # Transition to next round
-            self.advance_round()
+    def betting_round_complete(self):
+        actors = [player for player in self.state["players"] if self.can_act(player)]
+        if not actors:
             return True
-        return False
+        highest_bet = self.state["current_round_highest_bet"]
+        return all(
+            player["has_acted"] and player["current_bet"] == highest_bet
+            for player in actors
+        )
 
-    def advance_round(self):
+    def reset_betting_round(self):
+        for player in self.state["players"]:
+            player["current_bet"] = 0
+            player["has_acted"] = False
+        self.state["current_round_highest_bet"] = 0
+        self.state["last_raise_increment"] = BIG_BLIND
+        self.state["raise_closed_for"] = []
+
+    def check_betting_round_settled(self, deferred_street_events=None):
+        if not self.betting_round_complete():
+            return False
+
+        self.state["pot"] += sum(
+            player["current_bet"] for player in self.state["players"]
+        )
+        self.reset_betting_round()
+        self.advance_round(deferred_street_events)
+        return True
+
+    def advance_round(self, deferred_street_events=None):
         curr_round = self.state["round"]
-        deck = self.state["deck"]
-        players = self.state["players"]
-
-        # Check if we should skip betting rounds (all-in runout)
-        # If less than 2 players are active and have chips remaining, they can't make choices.
-        deciding_players = [p for p in players if not p["folded"] and not p["eliminated"] and not p["all_in"]]
-        
-        if len(deciding_players) < 2:
-            # Auto-runout to Showdown
-            while curr_round not in ("showdown", "finished"):
-                if curr_round == "preflop":
-                    # Burn 1, Deal 3 Flop
-                    deck.pop()
-                    self.state["community_cards"].extend([deck.pop(), deck.pop(), deck.pop()])
-                    curr_round = "flop"
-                elif curr_round == "flop":
-                    # Burn 1, Deal 1 Turn
-                    deck.pop()
-                    self.state["community_cards"].append(deck.pop())
-                    curr_round = "turn"
-                elif curr_round == "turn":
-                    # Burn 1, Deal 1 River
-                    deck.pop()
-                    self.state["community_cards"].append(deck.pop())
-                    curr_round = "river"
-                elif curr_round == "river":
-                    curr_round = "showdown"
-            
+        if not any(self.can_act(player) for player in self.state["players"]):
+            while curr_round in ("preflop", "flop", "turn"):
+                curr_round = self.deal_next_street(curr_round, deferred_street_events)
+                self.reset_betting_round()
             self.state["round"] = "showdown"
             self.execute_showdown()
             return
 
-        # Normal advancement
-        if curr_round == "preflop":
-            # Flop
-            deck.pop() # Burn
-            self.state["community_cards"].extend([deck.pop(), deck.pop(), deck.pop()])
-            self.state["round"] = "flop"
-            self.state["current_player"] = self.find_first_active_player_postflop()
-            self.state["last_action_desc"] += " Transition to Flop."
-        elif curr_round == "flop":
-            # Turn
-            deck.pop() # Burn
-            self.state["community_cards"].append(deck.pop())
-            self.state["round"] = "turn"
-            self.state["current_player"] = self.find_first_active_player_postflop()
-            self.state["last_action_desc"] += " Transition to Turn."
-        elif curr_round == "turn":
-            # River
-            deck.pop() # Burn
-            self.state["community_cards"].append(deck.pop())
-            self.state["round"] = "river"
-            self.state["current_player"] = self.find_first_active_player_postflop()
-            self.state["last_action_desc"] += " Transition to River."
+        if curr_round in ("preflop", "flop", "turn"):
+            self.deal_next_street(curr_round, deferred_street_events)
         elif curr_round == "river":
             self.state["round"] = "showdown"
             self.execute_showdown()
-        
-        # Check if the advanced round is already settled (e.g. if a player was all-in preflop)
-        if self.state["round"] != "showdown" and self.state["round"] != "finished":
-            self.check_betting_round_settled()
+
+    def deal_next_street(self, current_street, deferred_street_events=None):
+        deck = self.state["deck"]
+        if current_street == "preflop":
+            next_street, card_count = "flop", 3
+        elif current_street == "flop":
+            next_street, card_count = "turn", 1
+        elif current_street == "turn":
+            next_street, card_count = "river", 1
+        else:
+            raise ValueError(f"Cannot deal a street after {current_street}.")
+
+        deck.pop()
+        newly_public_cards = [deck.pop() for _ in range(card_count)]
+        self.state["community_cards"].extend(newly_public_cards)
+        self.state["round"] = next_street
+        self.state["current_player"] = self.find_first_active_player_postflop()
+        self.state["last_action_desc"] += f" Transition to {next_street.title()}."
+        street_event = {
+            "street": next_street,
+            "community_cards": newly_public_cards,
+            "pot_total": self.pot_total(),
+            "next_player": self.get_current_player_name(),
+        }
+        if deferred_street_events is None:
+            self.append_event("street", **street_event)
+        else:
+            deferred_street_events.append(street_event)
+        return next_street
 
     def find_first_active_player_postflop(self):
-        # Post-flop betting starts with the Small Blind or first active player left of Button
-        players = self.state["players"]
-        num_players = len(players)
-        idx = (self.state["dealer_button"] + 1) % num_players
-        for _ in range(num_players):
-            p = players[idx]
-            if not p["eliminated"] and not p["folded"] and not p["all_in"]:
-                return idx
-            idx = (idx + 1) % num_players
-        return -1
+        _small_blind, _big_blind, _preflop_first, postflop_first = self.position_indices()
+        return self.first_eligible_index(postflop_first)
 
     def execute_showdown(self):
         players = self.state["players"]

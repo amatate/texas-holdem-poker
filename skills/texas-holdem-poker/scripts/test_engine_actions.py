@@ -124,5 +124,79 @@ class TestLegalActions(unittest.TestCase):
         self.assertEqual(self.engine.state["event_log"], [])
 
 
+class TestOrderAndStreetProgression(unittest.TestCase):
+    def test_default_button_retains_the_seeded_starting_position(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=16)
+
+        # Seed 16 drew seat 1 before the legacy next-hand button advance.
+        self.assertEqual(engine.state["dealer_button"], 2)
+
+    def test_heads_up_button_posts_small_blind_and_acts_first_preflop(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=11, dealer_button=0)
+
+        self.assertEqual(engine.state["small_blind_index"], 0)
+        self.assertEqual(engine.state["big_blind_index"], 1)
+        self.assertEqual(engine.state["current_player"], 0)
+
+        engine.process_action("You", "call")
+        engine.process_action("Alice", "check")
+
+        self.assertEqual(engine.state["round"], "flop")
+        self.assertEqual(engine.state["current_player"], 1)
+
+    def test_big_blind_must_act_before_flop_when_action_is_unraised(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=12, dealer_button=0)
+
+        engine.process_action("You", "call")
+        engine.process_action("Alice", "call")
+
+        self.assertEqual(engine.state["round"], "preflop")
+        self.assertEqual(engine.get_current_player_name(), "Bob")
+
+    def test_street_event_follows_the_action_that_reveals_it(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=15, dealer_button=0)
+
+        engine.process_action("You", "call")
+        engine.process_action("Alice", "check")
+
+        self.assertEqual(
+            [(event["type"], event.get("player")) for event in engine.state["event_log"]],
+            [("action", "You"), ("action", "Alice"), ("street", None)],
+        )
+
+    def test_position_traversal_skips_eliminated_seats(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob", "Carol"], rng_seed=13, dealer_button=0)
+        engine.state["players"][1]["eliminated"] = True
+
+        small_blind, big_blind, preflop_first, postflop_first = engine.position_indices()
+
+        self.assertEqual((small_blind, big_blind, preflop_first, postflop_first), (2, 3, 0, 2))
+
+    def test_no_eligible_actors_auto_run_out_without_action_event(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], start_chips=5, rng_seed=14, dealer_button=0)
+
+        self.assertEqual(engine.state["round"], "finished")
+        self.assertEqual(engine.state["current_player"], -1)
+        self.assertEqual(
+            [event for event in engine.state["event_log"] if event["type"] == "action"],
+            [],
+        )
+        street_events = [event for event in engine.state["event_log"] if event["type"] == "street"]
+        self.assertEqual(
+            [(event["street"], len(event["community_cards"])) for event in street_events],
+            [("flop", 3), ("turn", 1), ("river", 1)],
+        )
+        self.assertEqual(
+            [card for event in street_events for card in event["community_cards"]],
+            engine.state["community_cards"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
