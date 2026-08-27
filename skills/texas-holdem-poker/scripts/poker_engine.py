@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import copy
+import hashlib
 import json
 import os
 import random
@@ -235,7 +236,28 @@ class PokerEngine:
     def __init__(self, state_file=None):
         self.state_file = Path(state_file or os.environ.get("POKER_STATE_FILE") or self.STATE_FILE)
         self.state = {}
-        self._rng = random.Random()
+
+    @staticmethod
+    def _derive_migration_seed(state):
+        replay_identity = state.get("game_id")
+        if replay_identity is None:
+            replay_identity = json.dumps(
+                state, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+            )
+        digest = hashlib.sha256(str(replay_identity).encode("utf-8")).digest()
+        return int.from_bytes(digest[:16], "big")
+
+    def _consume_rng(self, state=None):
+        state = self.state if state is None else state
+        seed = state.get("rng_seed")
+        counter = state.get("rng_counter")
+        self._require_integer(seed, "rng_seed")
+        self._require_integer(counter, "rng_counter")
+        if counter < 0:
+            raise ValueError("rng_counter cannot be negative")
+        stream_seed = hashlib.sha256(f"{seed}:{counter}".encode("ascii")).digest()
+        state["rng_counter"] = counter + 1
+        return random.Random(int.from_bytes(stream_seed, "big"))
 
     def migrate_state(self, state):
         if state.get("schema_version", 1) > SCHEMA_VERSION:
@@ -257,8 +279,10 @@ class PokerEngine:
                 if key not in player:
                     player[key] = list(default) if isinstance(default, list) else default
 
+        if state.get("rng_seed") is None:
+            state["rng_seed"] = self._derive_migration_seed(state)
+        state.setdefault("rng_counter", max(0, state.get("hand_count", 0)))
         state.setdefault("game_id", str(uuid4()))
-        state.setdefault("rng_seed", 0)
         state.setdefault("event_log", [])
         state.setdefault("hand_summaries", [])
         state.setdefault("hand_start_stacks", {})
@@ -358,9 +382,11 @@ class PokerEngine:
         players = state.get("players", [])
         for field in (
             "pot", "initial_total_chips", "current_round_highest_bet",
-            "last_raise_increment",
+            "last_raise_increment", "rng_seed", "rng_counter",
         ):
             self._require_integer(state.get(field, 0), field)
+        if state.get("rng_counter", 0) < 0:
+            raise ValueError("rng_counter cannot be negative")
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 self._require_integer(player.get(field, 0), field)
@@ -404,6 +430,8 @@ class PokerEngine:
             original_events = previous_state.get("event_log", [])
             if state.get("event_log", [])[:len(original_events)] != original_events:
                 raise ValueError("event log prefix is immutable")
+            if state.get("rng_counter", 0) < previous_state.get("rng_counter", 0):
+                raise ValueError("rng_counter cannot decrease")
 
         current_player = state.get("current_player", -1)
         if state.get("round") in ("finished", "showdown"):
@@ -517,8 +545,12 @@ class PokerEngine:
         return {"ok": True, "state": player_view(self.state, player_name)}
 
     def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
-        rng = random.Random(rng_seed)
-        self._rng = rng
+        actual_seed = (
+            random.SystemRandom().getrandbits(128)
+            if rng_seed is None else rng_seed
+        )
+        self._require_integer(actual_seed, "rng_seed")
+        initial_rng = random.Random(actual_seed)
         if dealer_button is not None:
             self._require_integer(dealer_button, "dealer_button")
             if not 0 <= dealer_button < len(player_names):
@@ -541,7 +573,8 @@ class PokerEngine:
         self.state = {
             "schema_version": SCHEMA_VERSION,
             "game_id": str(uuid4()),
-            "rng_seed": rng_seed,
+            "rng_seed": actual_seed,
+            "rng_counter": 0,
             "initial_total_chips": start_chips * len(players),
             "event_log": [],
             "hand_summaries": [],
@@ -551,7 +584,7 @@ class PokerEngine:
             # start_next_hand advances the button before a hand. Preserve the
             # existing seeded path, while an injected seat is made the dealer.
             "dealer_button": (
-                rng.randint(0, len(players) - 1)
+                initial_rng.randint(0, len(players) - 1)
                 if dealer_button is None else (dealer_button - 1) % len(players)
             ),
             "players": players,
@@ -610,7 +643,7 @@ class PokerEngine:
         
         # Prepare deck
         deck = [f"{r}{s}" for r in RANKS for s in SUITS]
-        self._rng.shuffle(deck)
+        self._consume_rng().shuffle(deck)
         self.state["deck"] = deck
         self.state["hand_start_stacks"] = {
             player["name"]: player["chips"] for player in players

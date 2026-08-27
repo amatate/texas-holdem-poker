@@ -104,6 +104,11 @@ def run_legal_random_walk(engine, seed, accepted_action_target):
     return accepted_actions
 
 
+def finish_hand_by_folding(engine):
+    while engine.state["round"] != "finished":
+        engine.process_action(engine.get_current_player_name(), "fold")
+
+
 class TestSchemaV2(unittest.TestCase):
     def test_new_game_has_replay_and_session_metadata(self):
         engine = PokerEngine()
@@ -115,6 +120,16 @@ class TestSchemaV2(unittest.TestCase):
         self.assertEqual(engine.state["event_log"], [])
         self.assertEqual(engine.state["hand_summaries"], [])
         self.assertEqual(engine.state["session_preferences"]["auto_next_hand"], True)
+
+    def test_seedless_game_persists_an_actual_replay_seed(self):
+        engine = PokerEngine()
+
+        engine.init_game(["You", "Alice", "Bob"])
+
+        self.assertIs(type(engine.state["rng_seed"]), int)
+        self.assertGreaterEqual(engine.state["rng_seed"], 0)
+        self.assertIs(type(engine.state["rng_counter"]), int)
+        self.assertGreater(engine.state["rng_counter"], 0)
 
     def test_load_migrates_v1_without_changing_chip_total(self):
         old = {
@@ -154,6 +169,89 @@ class TestSchemaV2(unittest.TestCase):
         public_state = json.loads(output.getvalue())["public"]
         self.assertEqual([p["name"] for p in public_state["players"]], ["You", "Alice"])
         self.assertEqual(sum(p["chips"] + p["current_bet"] for p in engine.state["players"]), 2000)
+
+    def test_migration_normalizes_legacy_seedless_rng_metadata(self):
+        old = {
+            "schema_version": 2,
+            "game_id": "legacy-seedless-game",
+            "rng_seed": None,
+            "players": [
+                {"name": "You", "chips": 1000},
+                {"name": "Alice", "chips": 1000},
+            ],
+            "pot": 0,
+            "hand_count": 3,
+        }
+
+        first = PokerEngine().migrate_state(copy.deepcopy(old))
+        second = PokerEngine().migrate_state(copy.deepcopy(old))
+
+        self.assertIs(type(first["rng_seed"]), int)
+        self.assertEqual(first["rng_seed"], second["rng_seed"])
+        self.assertEqual(first["rng_counter"], 3)
+
+
+class TestDeterministicRngPersistence(unittest.TestCase):
+    @staticmethod
+    def deal_signature(engine):
+        return {
+            "dealer_button": engine.state["dealer_button"],
+            "deck": list(engine.state["deck"]),
+            "hole_cards": {
+                player["name"]: list(player["hole_cards"])
+                for player in engine.state["players"]
+            },
+            "rng_counter": engine.state.get("rng_counter"),
+        }
+
+    def test_future_hand_matches_uninterrupted_and_reloaded_play(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            uninterrupted_path = directory / "uninterrupted.json"
+            reloaded_path = directory / "reloaded.json"
+            uninterrupted = PokerEngine(state_file=uninterrupted_path)
+            uninterrupted.init_game(["You", "Alice", "Bob"], rng_seed=2718)
+            finish_hand_by_folding(uninterrupted)
+            reloaded_path.write_bytes(uninterrupted_path.read_bytes())
+
+            uninterrupted.start_next_hand()
+            reloaded = PokerEngine(state_file=reloaded_path)
+            reloaded.load_state()
+            reloaded.start_next_hand()
+
+        self.assertEqual(
+            self.deal_signature(uninterrupted), self.deal_signature(reloaded)
+        )
+
+    def test_failed_save_retry_reuses_the_same_candidate_randomness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            retry_path = directory / "retry.json"
+            control_path = directory / "control.json"
+            retrying = PokerEngine(state_file=retry_path)
+            retrying.init_game(["You", "Alice", "Bob"], rng_seed=3141)
+            finish_hand_by_folding(retrying)
+            control = copy.deepcopy(retrying)
+            control.state_file = control_path
+            control.save_state()
+            before_state = copy.deepcopy(retrying.state)
+            before_file = retry_path.read_bytes()
+            real_save = retrying.save_state_atomic
+
+            def reject_save(_state=None):
+                raise OSError("injected save failure")
+
+            retrying.save_state_atomic = reject_save
+            with self.assertRaisesRegex(OSError, "injected save failure"):
+                retrying.start_next_hand()
+            self.assertEqual(retrying.state, before_state)
+            self.assertEqual(retry_path.read_bytes(), before_file)
+
+            retrying.save_state_atomic = real_save
+            retrying.start_next_hand()
+            control.start_next_hand()
+
+        self.assertEqual(self.deal_signature(retrying), self.deal_signature(control))
 
 
 class TestPersistenceAndHistory(unittest.TestCase):
