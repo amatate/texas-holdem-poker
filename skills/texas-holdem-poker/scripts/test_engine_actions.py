@@ -22,6 +22,7 @@ def configure_action_state(engine, *, current, highest, last_full_raise, players
         player.update(
             chips=chips, current_bet=street_bet, total_bet_in_hand=street_bet,
             has_acted=player["name"] in acted, folded=False, all_in=False,
+            last_action_bet=highest if player["name"] in acted else None,
         )
     engine.state["initial_total_chips"] = engine.pot_total() + sum(
         player["chips"] for player in engine.state["players"]
@@ -59,6 +60,39 @@ class TestLegalActions(unittest.TestCase):
         self.assertTrue(self.engine.player_by_name("Alice")["has_acted"])
         self.assertTrue(self.engine.player_by_name("Bob")["has_acted"])
         self.assertFalse(self.engine.legal_actions("Alice")["can_raise"])
+
+    def test_cumulative_short_all_ins_reopen_raise_at_full_increment(self):
+        configure_action_state(
+            self.engine,
+            current="You", highest=100, last_full_raise=60,
+            players={"You": (30, 100), "Alice": (60, 100), "Bob": (900, 100)},
+            acted={"Bob"},
+        )
+
+        self.engine.process_action("You", "all_in")
+        self.assertFalse(self.engine.legal_actions("Bob")["can_raise"])
+        self.engine.process_action("Alice", "all_in")
+
+        self.assertEqual(self.engine.state["current_round_highest_bet"], 160)
+        self.assertEqual(self.engine.get_current_player_name(), "Bob")
+        self.assertTrue(self.engine.legal_actions("Bob")["can_raise"])
+        self.assertIn("all_in", self.engine.legal_actions("Bob")["actions"])
+
+    def test_cumulative_short_all_ins_below_full_increment_stay_closed(self):
+        configure_action_state(
+            self.engine,
+            current="You", highest=100, last_full_raise=60,
+            players={"You": (30, 100), "Alice": (50, 100), "Bob": (900, 100)},
+            acted={"Bob"},
+        )
+
+        self.engine.process_action("You", "all_in")
+        self.engine.process_action("Alice", "all_in")
+
+        self.assertEqual(self.engine.state["current_round_highest_bet"], 150)
+        self.assertEqual(self.engine.get_current_player_name(), "Bob")
+        self.assertFalse(self.engine.legal_actions("Bob")["can_raise"])
+        self.assertNotIn("all_in", self.engine.legal_actions("Bob")["actions"])
 
     def test_raise_closed_player_cannot_advertise_all_in_raise(self):
         configure_action_state(

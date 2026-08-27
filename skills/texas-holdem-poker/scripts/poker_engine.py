@@ -92,16 +92,19 @@ def legal_actions_for_state(state, player_name):
     to_call = max(0, state["current_round_highest_bet"] - player["current_bet"])
     max_raise_to = player["current_bet"] + player["chips"]
     min_raise_to = state["current_round_highest_bet"] + state["last_raise_increment"]
-    can_raise = (
-        player_name not in state.get("raise_closed_for", [])
-        and max_raise_to >= min_raise_to
+    last_action_bet = player.get("last_action_bet")
+    raising_is_open = (
+        last_action_bet is None
+        or state["current_round_highest_bet"] - last_action_bet
+        >= state["last_raise_increment"]
     )
+    can_raise = raising_is_open and max_raise_to >= min_raise_to
     actions = ["fold", "call" if to_call else "check"]
     if can_raise:
         actions.append("raise")
     can_all_in = player["chips"] and (
         max_raise_to <= state["current_round_highest_bet"]
-        or player_name not in state.get("raise_closed_for", [])
+        or raising_is_open
     )
     if can_all_in:
         actions.append("all_in")
@@ -275,9 +278,17 @@ class PokerEngine:
             "has_acted": False,
         }
         for player in state.get("players", []):
+            missing_last_action_bet = "last_action_bet" not in player
             for key, default in player_defaults.items():
                 if key not in player:
                     player[key] = list(default) if isinstance(default, list) else default
+            if missing_last_action_bet:
+                player["last_action_bet"] = (
+                    state.get("current_round_highest_bet", 0)
+                    if player.get("has_acted")
+                    or player.get("name") in state.get("raise_closed_for", [])
+                    else None
+                )
 
         if state.get("rng_seed") is None:
             state["rng_seed"] = self._derive_migration_seed(state)
@@ -567,7 +578,8 @@ class PokerEngine:
                 "current_bet": 0,
                 "total_bet_in_hand": 0,
                 "last_action": "",
-                "has_acted": False
+                "has_acted": False,
+                "last_action_bet": None,
             })
         
         self.state = {
@@ -637,6 +649,7 @@ class PokerEngine:
             p["hole_cards"] = []
             p["last_action"] = ""
             p["has_acted"] = False
+            p["last_action_bet"] = None
 
         # Advance the button to the next seat that remains in the tournament.
         self.state["dealer_button"] = self.next_live_index(self.state["dealer_button"])
@@ -782,6 +795,16 @@ class PokerEngine:
             if player["name"] != player_name:
                 player["has_acted"] = False
 
+    def _sync_raise_closed_for(self):
+        highest_bet = self.state["current_round_highest_bet"]
+        full_raise_increment = self.state["last_raise_increment"]
+        self.state["raise_closed_for"] = [
+            player["name"]
+            for player in self.state["players"]
+            if player.get("last_action_bet") is not None
+            and highest_bet - player["last_action_bet"] < full_raise_increment
+        ]
+
     def _process_action(self, player_name, action_type, amount=0):
         players = self.state["players"]
         curr_idx = self.state["current_player"]
@@ -897,6 +920,8 @@ class PokerEngine:
         else:
             raise ValueError(f"Unknown action type: {action_type}")
 
+        curr_player["last_action_bet"] = self.state["current_round_highest_bet"]
+        self._sync_raise_closed_for()
         self.state["last_action_desc"] = action_desc
         street_total = curr_player["current_bet"]
         stack_after = curr_player["chips"]
@@ -964,6 +989,7 @@ class PokerEngine:
         for player in self.state["players"]:
             player["current_bet"] = 0
             player["has_acted"] = False
+            player["last_action_bet"] = None
         self.state["current_round_highest_bet"] = 0
         self.state["last_raise_increment"] = BIG_BLIND
         self.state["raise_closed_for"] = []
