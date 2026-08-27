@@ -32,6 +32,10 @@ PUBLIC_EVENT_FIELDS = {
     "tournament_finished": {"winner"},
 }
 
+REQUIRED_EVENT_FIELDS = {
+    event_type: set(fields) for event_type, fields in PUBLIC_EVENT_FIELDS.items()
+}
+
 EVENT_CHIP_FIELDS = {
     "action": {"amount_added", "street_total", "stack_after", "pot_total"},
     "street": {"pot_total"},
@@ -259,6 +263,7 @@ class PokerEngine:
         state.setdefault("hand_summaries", [])
         state.setdefault("hand_start_stacks", {})
         state.setdefault("raise_closed_for", [])
+        state.setdefault("tournament_finished", False)
         state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
         state["initial_total_chips"] = state.get(
             "initial_total_chips",
@@ -330,9 +335,13 @@ class PokerEngine:
             raise ValueError(
                 f"private or unsupported fields for {event_type}: {sorted(unexpected)}"
             )
+        missing = REQUIRED_EVENT_FIELDS[event_type] - set(fields)
+        if missing:
+            raise ValueError(
+                f"{event_type} event missing required fields: {sorted(missing)}"
+            )
         for field in EVENT_CHIP_FIELDS[event_type]:
-            if field in fields:
-                self._require_integer(fields[field], f"event {field}")
+            self._require_integer(fields[field], f"event {field}")
 
         event_ids = [event.get("event_id", 0) for event in state.get("event_log", [])]
         event = {
@@ -408,9 +417,13 @@ class PokerEngine:
                 raise ValueError("unsupported public event type")
             self._require_integer(event.get("event_id"), "event_id")
             self._require_integer(event.get("hand_count"), "event hand_count")
+            missing = REQUIRED_EVENT_FIELDS[event_type] - set(event)
+            if missing:
+                raise ValueError(
+                    f"{event_type} event missing required fields: {sorted(missing)}"
+                )
             for field in EVENT_CHIP_FIELDS[event_type]:
-                if field in event:
-                    self._require_integer(event[field], f"event {field}")
+                self._require_integer(event[field], f"event {field}")
             if event.get("event_id", 0) <= previous_event_id:
                 raise ValueError("event ids must be monotonic")
             if set(event) - {"event_id", "type", "hand_count"} - PUBLIC_EVENT_FIELDS[event_type]:
@@ -471,6 +484,34 @@ class PokerEngine:
     def legal_actions(self, player_name):
         return legal_actions_for_state(self.state, player_name)
 
+    @staticmethod
+    def error_result(error, *, legal_actions=None, code="INVALID_ACTION"):
+        return {
+            "ok": False,
+            "error": {"code": code, "message": str(error)},
+            "legal_actions": legal_actions,
+            "retryable": True,
+        }
+
+    def invalid_action_result(self, player_name, error):
+        legal_actions = None
+        if (
+            player_name is not None
+            and player_name == self.get_current_player_name()
+        ):
+            legal_actions = self.legal_actions(player_name)
+        return self.error_result(error, legal_actions=legal_actions)
+
+    def try_action(self, player_name, action_type, amount=0):
+        try:
+            self.process_action(player_name, action_type, amount)
+        except ValueError as error:
+            return self.invalid_action_result(player_name, error)
+
+        from state_views import player_view
+
+        return {"ok": True, "state": player_view(self.state, player_name)}
+
     def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
         rng = random.Random(rng_seed)
         self._rng = rng
@@ -517,6 +558,7 @@ class PokerEngine:
             "raise_closed_for": [],
             "current_player": -1,
             "round": "finished", # Will transition to preflop on next_hand
+            "tournament_finished": False,
             "last_action_desc": "Game initialized."
         }
         self.start_next_hand()
@@ -527,14 +569,21 @@ class PokerEngine:
     def _start_next_hand(self):
         players = self.state["players"]
         self.archive_hand_summary()
+        players_with_chips = [player for player in players if player["chips"] > 0]
+        if self.state.get("tournament_finished") or len(players_with_chips) <= 1:
+            self.state["tournament_finished"] = True
+            self.state["round"] = "finished"
+            self.state["current_player"] = -1
+            return
+
+        self.state["tournament_finished"] = False
         for settlement_field in (
             "showdown_results", "finish_reason", "gross_payouts", "invested",
             "uncalled_returns", "net_results", "side_pots", "winners",
         ):
             self.state.pop(settlement_field, None)
         
-        # Check if players are eliminated
-        active_count = 0
+        # Mark seats that will be skipped by the next deal.
         for p in players:
             if p["chips"] <= 0:
                 p["eliminated"] = True
@@ -544,21 +593,11 @@ class PokerEngine:
                 p["eliminated"] = False
                 p["folded"] = False
                 p["all_in"] = False
-                active_count += 1
             p["current_bet"] = 0
             p["total_bet_in_hand"] = 0
             p["hole_cards"] = []
             p["last_action"] = ""
             p["has_acted"] = False
-            
-        if active_count < 2:
-            self.state["round"] = "finished"
-            # Find the winner
-            winners = [p["name"] for p in players if not p.get("eliminated", False)]
-            winner_str = winners[0] if winners else "No one"
-            self.state["last_action_desc"] = f"Game Over! {winner_str} wins the tournament!"
-            self.state["current_player"] = -1
-            return
 
         # Advance the button to the next seat that remains in the tournament.
         self.state["dealer_button"] = self.next_live_index(self.state["dealer_button"])
@@ -1055,6 +1094,12 @@ class PokerEngine:
 
         uncalled_returns, contested = self._remove_uncalled_excess(invested)
         side_pots = self.build_side_pots(contested, eligible_names)
+        if finish_reason == "all_others_folded":
+            for side_pot in side_pots:
+                if not side_pot["eligible"]:
+                    # A player may remain live below a tier created by players
+                    # who later folded. The last live hand wins that dead tier.
+                    side_pot["eligible"] = list(eligible_names)
         self._allocate_side_pots(side_pots, player_scores=player_scores)
 
         gross_payouts = {player["name"]: 0 for player in players}
@@ -1176,16 +1221,17 @@ class PokerEngine:
 
 def main():
     engine = PokerEngine()
-    engine.load_state()
-
-    if len(sys.argv) < 2:
-        print("Usage: poker_engine.py [init | action | next_hand | show] ...")
-        sys.exit(1)
-
-    cmd = sys.argv[1]
-    debug = has_unconsumed_cli_flag(sys.argv, "--debug")
+    cmd = sys.argv[1] if len(sys.argv) >= 2 else None
+    debug = has_unconsumed_cli_flag(sys.argv, "--debug") if cmd else False
+    player = None
 
     try:
+        engine.load_state()
+        if cmd is None:
+            raise ValueError(
+                "Usage: poker_engine.py [init | action | next_hand | show] ..."
+            )
+
         if cmd == "init":
             # --players <names_comma_separated>
             players_str = "You,Alex,Jamie,Taylor,Morgan,Casey"
@@ -1193,12 +1239,14 @@ def main():
                 idx = sys.argv.index("--players")
                 players_str = sys.argv[idx + 1]
             player_names = [p.strip() for p in players_str.split(",")]
-            engine.init_game(player_names)
+            rng_seed = None
+            if "--seed" in sys.argv:
+                rng_seed = int(sys.argv[sys.argv.index("--seed") + 1])
+            engine.init_game(player_names, rng_seed=rng_seed)
             engine.print_state_json(debug=debug)
             
         elif cmd == "action":
             # --player <name> --type <fold/check/call/raise> [--amount <amount>]
-            player = None
             action_type = None
             amount = 0
             
@@ -1210,10 +1258,12 @@ def main():
                 amount = int(sys.argv[sys.argv.index("--amount") + 1])
                 
             if not player or not action_type:
-                print("Error: --player and --type are required for action.", file=sys.stderr)
-                sys.exit(1)
-                
-            engine.process_action(player, action_type, amount)
+                raise ValueError("--player and --type are required for action.")
+
+            result = engine.try_action(player, action_type, amount)
+            if not result["ok"]:
+                print(json.dumps(result, ensure_ascii=False))
+                return 1
             
             # If the round advanced to finished (or showdown) during process_action, 
             # the state will show the showdown results.
@@ -1227,12 +1277,17 @@ def main():
             engine.print_state_json(debug=debug)
             
         else:
-            print(f"Unknown command: {cmd}", file=sys.stderr)
-            sys.exit(1)
+            raise ValueError(f"Unknown command: {cmd}")
             
     except Exception as e:
-        print(json.dumps({"error": str(e)}))
-        sys.exit(1)
+        result = (
+            engine.invalid_action_result(player, e)
+            if cmd == "action"
+            else engine.error_result(e, code="COMMAND_ERROR")
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 1
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -34,6 +34,76 @@ def configure_showdown_state(
     engine.state["initial_total_chips"] = len(names) * 1000
 
 
+def configure_finished_tournament(engine):
+    engine.init_game(["You", "Alice", "Bob"], rng_seed=40, dealer_button=0)
+    end_stacks = {"You": 3000, "Alice": 0, "Bob": 0}
+    for player in engine.state["players"]:
+        player.update(
+            chips=end_stacks[player["name"]],
+            current_bet=0,
+            total_bet_in_hand=1000,
+            folded=False,
+            all_in=player["name"] != "You",
+        )
+    engine.state.update(
+        round="finished",
+        current_player=-1,
+        finish_reason="showdown",
+        tournament_finished=False,
+        showdown_results=[
+            {
+                "name": "You",
+                "hole_cards": list(engine.player_by_name("You")["hole_cards"]),
+                "hand_rank_name": "Straight Flush",
+                "won_chips": 3000,
+                "score_repr": "(8, [14])",
+            }
+        ],
+        gross_payouts={"You": 3000, "Alice": 0, "Bob": 0},
+        invested={"You": 1000, "Alice": 1000, "Bob": 1000},
+        uncalled_returns={},
+        net_results={"You": 2000, "Alice": -1000, "Bob": -1000},
+        side_pots=[],
+        winners=["You"],
+    )
+    return end_stacks
+
+
+def run_legal_random_walk(engine, seed, accepted_action_target):
+    action_rng = random.Random(seed)
+    player_names = [player["name"] for player in engine.state["players"]]
+    initial_game_seed = engine.state.get("rng_seed") or 0
+    accepted_actions = 0
+    restart_count = 0
+
+    while accepted_actions < accepted_action_target:
+        if engine.state["round"] == "finished":
+            if engine.state.get("tournament_finished"):
+                restart_count += 1
+                engine.init_game(
+                    player_names,
+                    rng_seed=initial_game_seed + restart_count,
+                )
+            else:
+                engine.start_next_hand()
+            engine.validate_invariants()
+            continue
+
+        actor = engine.get_current_player_name()
+        legal = engine.legal_actions(actor)
+        action = action_rng.choice(legal["actions"])
+        amount = 0
+        if action == "raise":
+            amount = action_rng.randint(
+                legal["min_raise_to"], legal["max_raise_to"]
+            )
+        engine.process_action(actor, action, amount)
+        accepted_actions += 1
+        engine.validate_invariants()
+
+    return accepted_actions
+
+
 class TestSchemaV2(unittest.TestCase):
     def test_new_game_has_replay_and_session_metadata(self):
         engine = PokerEngine()
@@ -199,6 +269,27 @@ class TestPersistenceAndHistory(unittest.TestCase):
         community_cards.append("Js")
 
         self.assertEqual(event["community_cards"], ["As", "Ks", "Qs"])
+
+    def test_append_event_rejects_missing_required_action_fields(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=12)
+
+        with self.assertRaisesRegex(ValueError, "missing required fields"):
+            engine.append_event(
+                player=engine.get_current_player_name(),
+                action="fold",
+            )
+
+        self.assertEqual(engine.state["event_log"], [])
+
+    def test_invariant_rejects_action_event_missing_normalized_field(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=13)
+        engine.process_action(engine.get_current_player_name(), "call")
+        del engine.state["event_log"][0]["amount_added"]
+
+        with self.assertRaisesRegex(ValueError, "missing required fields"):
+            engine.validate_invariants()
 
 
 class TestPotAccounting(unittest.TestCase):
@@ -397,3 +488,124 @@ class TestPotAccounting(unittest.TestCase):
         )
         completed_side_pots[0]["contributors"].append("Mallory")
         self.assertNotIn("Mallory", summary["side_pots"][0]["contributors"])
+
+
+class TestEngineHardening(unittest.TestCase):
+    def test_invalid_action_is_atomic_and_returns_retryable_legal_actions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=41)
+            actor = engine.get_current_player_name()
+            before_state = copy.deepcopy(engine.state)
+            before_file = path.read_bytes()
+
+            result = engine.try_action(actor, "raise", 1)
+
+            self.assertEqual(engine.state, before_state)
+            self.assertEqual(path.read_bytes(), before_file)
+
+        self.assertEqual(
+            set(result), {"ok", "error", "legal_actions", "retryable"}
+        )
+        self.assertIs(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "INVALID_ACTION")
+        self.assertTrue(result["retryable"])
+        self.assertEqual(
+            result["legal_actions"],
+            {
+                "actions": ["fold", "call", "raise", "all_in"],
+                "to_call": 10,
+                "min_raise_to": 20,
+                "max_raise_to": 1000,
+                "can_raise": True,
+            },
+        )
+
+    def test_wrong_player_error_does_not_advertise_legal_actions(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=42)
+        actor = engine.get_current_player_name()
+        wrong_player = next(
+            player["name"] for player in engine.state["players"]
+            if player["name"] != actor
+        )
+
+        result = engine.try_action(wrong_player, "fold")
+
+        self.assertIs(result["ok"], False)
+        self.assertIsNone(result["legal_actions"])
+        self.assertEqual(engine.get_current_player_name(), actor)
+
+    def test_success_returns_player_view_without_raw_state(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=43)
+        actor = engine.get_current_player_name()
+        actor_cards = list(engine.player_by_name(actor)["hole_cards"])
+
+        result = engine.try_action(actor, "call")
+
+        self.assertEqual(set(result), {"ok", "state"})
+        self.assertIs(result["ok"], True)
+        self.assertNotIn("deck", result["state"])
+        self.assertNotIn("hand_summaries", result["state"])
+        viewed_actor = next(
+            player for player in result["state"]["players"]
+            if player["name"] == actor
+        )
+        self.assertEqual(viewed_actor["hole_cards"], actor_cards)
+        for player in result["state"]["players"]:
+            if player["name"] != actor:
+                self.assertNotIn("hole_cards", player)
+
+    def test_tournament_end_archives_and_retains_final_hand_without_dealing(self):
+        engine = PokerEngine()
+        end_stacks = configure_finished_tournament(engine)
+        hand_count = engine.state["hand_count"]
+        deck = list(engine.state["deck"])
+        hole_cards = {
+            player["name"]: list(player["hole_cards"])
+            for player in engine.state["players"]
+        }
+        retained_fields = (
+            "showdown_results", "gross_payouts", "invested",
+            "uncalled_returns", "net_results", "side_pots", "winners",
+            "finish_reason",
+        )
+        final_hand = {
+            field: copy.deepcopy(engine.state[field]) for field in retained_fields
+        }
+
+        engine.start_next_hand()
+
+        self.assertTrue(engine.state["tournament_finished"])
+        self.assertEqual(engine.state["hand_count"], hand_count)
+        self.assertEqual(engine.state["deck"], deck)
+        self.assertEqual(
+            {
+                player["name"]: player["hole_cards"]
+                for player in engine.state["players"]
+            },
+            hole_cards,
+        )
+        self.assertEqual(
+            {field: engine.state[field] for field in retained_fields},
+            final_hand,
+        )
+        summary = engine.state["hand_summaries"][-1]
+        self.assertEqual(summary["showdown_results"], final_hand["showdown_results"])
+        self.assertEqual(summary["final_stacks"], end_stacks)
+
+    def test_seeded_random_walk_accepts_five_thousand_legal_actions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = PokerEngine(state_file=Path(directory) / "state.json")
+            engine.init_game(
+                ["You", "A", "B", "C", "D", "E"], rng_seed=43
+            )
+
+            accepted_actions = run_legal_random_walk(
+                engine, seed=99, accepted_action_target=5000
+            )
+
+        self.assertEqual(accepted_actions, 5000)
+        engine.validate_invariants()

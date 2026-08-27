@@ -1,4 +1,10 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from poker_engine import PokerEngine
 
@@ -123,6 +129,36 @@ class TestLegalActions(unittest.TestCase):
         self.assertEqual(self.engine.state["current_round_highest_bet"], 100)
         self.assertEqual(self.engine.state["event_log"], [])
 
+    def test_last_live_player_wins_folded_players_higher_side_tier(self):
+        self.engine.state.update(
+            round="flop",
+            pot=280,
+            current_player=0,
+            current_round_highest_bet=0,
+            last_raise_increment=10,
+        )
+        for player in self.engine.state["players"]:
+            contribution = {"You": 100, "Alice": 80, "Bob": 100}[
+                player["name"]
+            ]
+            player.update(
+                chips=1000 - contribution,
+                current_bet=0,
+                total_bet_in_hand=contribution,
+                folded=player["name"] == "Bob",
+                all_in=player["name"] == "Alice",
+                eliminated=False,
+                has_acted=False,
+            )
+
+        self.engine.process_action("You", "fold")
+
+        self.assertEqual(self.engine.state["finish_reason"], "all_others_folded")
+        self.assertEqual(
+            self.engine.state["gross_payouts"],
+            {"You": 0, "Alice": 280, "Bob": 0},
+        )
+
 
 class TestOrderAndStreetProgression(unittest.TestCase):
     def test_default_button_retains_the_seeded_starting_position(self):
@@ -237,6 +273,85 @@ class TestOrderAndStreetProgression(unittest.TestCase):
             [None, None, None, None],
         )
         engine.validate_invariants()
+
+
+class TestCliHardening(unittest.TestCase):
+    @staticmethod
+    def run_cli(state_path, *arguments):
+        environment = dict(os.environ)
+        environment["POKER_STATE_FILE"] = str(state_path)
+        return subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).with_name("poker_engine.py")),
+                *arguments,
+            ],
+            capture_output=True,
+            check=False,
+            env=environment,
+            text=True,
+        )
+
+    def test_init_seed_smoke_returns_private_safe_schema_v2_view(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+
+            result = self.run_cli(
+                state_path,
+                "init",
+                "--players", "You,Alice,Bob",
+                "--seed", "41",
+            )
+            raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        payload = json.loads(result.stdout)
+        rendered = json.dumps(payload)
+        self.assertEqual(payload["public"]["schema_version"], 2)
+        self.assertEqual(payload["public"]["pot_total"], 15)
+        self.assertEqual(raw_state["rng_seed"], 41)
+        self.assertNotIn("deck", rendered)
+        alice = next(
+            player for player in payload["public"]["players"]
+            if player["name"] == "Alice"
+        )
+        self.assertNotIn("hole_cards", alice)
+
+    def test_invalid_action_cli_returns_structured_private_safe_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=state_path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=44)
+            actor = engine.get_current_player_name()
+            opponent_cards = list(next(
+                player["hole_cards"] for player in engine.state["players"]
+                if player["name"] != actor
+            ))
+            before_file = state_path.read_bytes()
+
+            result = self.run_cli(
+                state_path,
+                "action",
+                "--player", actor,
+                "--type", "raise",
+                "--amount", "1",
+            )
+
+            self.assertEqual(state_path.read_bytes(), before_file)
+
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        rendered = json.dumps(payload)
+        self.assertEqual(
+            set(payload), {"ok", "error", "legal_actions", "retryable"}
+        )
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["error"]["code"], "INVALID_ACTION")
+        self.assertTrue(payload["retryable"])
+        self.assertIn("raise", payload["legal_actions"]["actions"])
+        self.assertNotIn("deck", rendered)
+        for card in opponent_cards:
+            self.assertNotIn(card, rendered)
 
 
 if __name__ == "__main__":
