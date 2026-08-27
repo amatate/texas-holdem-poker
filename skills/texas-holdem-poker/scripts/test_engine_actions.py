@@ -54,6 +54,21 @@ class TestLegalActions(unittest.TestCase):
         self.assertTrue(self.engine.player_by_name("Bob")["has_acted"])
         self.assertFalse(self.engine.legal_actions("Alice")["can_raise"])
 
+    def test_raise_closed_player_cannot_advertise_all_in_raise(self):
+        configure_action_state(
+            self.engine,
+            current="Alice", highest=110, last_full_raise=60,
+            players={"You": (0, 110), "Alice": (900, 100), "Bob": (900, 100)},
+            acted={"You", "Alice", "Bob"},
+        )
+        self.engine.player_by_name("You")["all_in"] = True
+        self.engine.state["raise_closed_for"] = ["Alice", "Bob"]
+
+        actions = self.engine.legal_actions("Alice")["actions"]
+
+        self.assertIn("call", actions)
+        self.assertNotIn("all_in", actions)
+
     def test_below_call_short_all_in_never_lowers_highest_bet(self):
         configure_action_state(
             self.engine,

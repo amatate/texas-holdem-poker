@@ -476,7 +476,11 @@ class PokerEngine:
         actions = ["fold", "call" if to_call else "check"]
         if can_raise:
             actions.append("raise")
-        if player["chips"]:
+        can_all_in = player["chips"] and (
+            max_raise_to <= self.state["current_round_highest_bet"]
+            or player_name not in self.state.get("raise_closed_for", [])
+        )
+        if can_all_in:
             actions.append("all_in")
         return {
             "actions": actions,
@@ -742,12 +746,6 @@ class PokerEngine:
                 action_desc = f"{player_name} raises to {amount}."
         elif action_type == "all_in":
             target_total = legal["max_raise_to"]
-            if (
-                target_total > highest_bet
-                and player_name in self.state.get("raise_closed_for", [])
-            ):
-                raise ValueError(f"Raising is closed for {player_name}.")
-
             amount_added = curr_player["chips"]
             curr_player["chips"] = 0
             curr_player["current_bet"] = target_total
