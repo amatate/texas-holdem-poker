@@ -410,6 +410,9 @@ class PokerEngine:
                 continue
             player.setdefault("profile", generated_profiles[player["name"]].to_dict())
             player.setdefault("memory", {})
+            memory = self._validated_npc_memory(player)
+            if player["memory"]:
+                player["memory"] = memory.to_dict()
             player.setdefault("decision_traces", [])
             if type(player["decision_traces"]) is not list:
                 raise InvalidStateError("decision_traces must be a list")
@@ -562,6 +565,12 @@ class PokerEngine:
                 raise InvalidStateError("decision_traces must be a list")
             if len(decision_traces) > 200:
                 raise InvalidStateError("decision_traces must contain at most 200 entries")
+            if player.get("name") != "You":
+                memory = self._validated_npc_memory(player)
+                if memory.last_processed_hand > state.get("hand_count", 0):
+                    raise InvalidStateError(
+                        "NPC memory cannot be ahead of the current hand"
+                    )
         for field in (
             "gross_payouts", "invested", "uncalled_returns", "net_results",
         ):
@@ -805,6 +814,17 @@ class PokerEngine:
         ):
             raise InvalidStateError("NPC size preferences must be normalized")
         return profile
+
+    @staticmethod
+    def _validated_npc_memory(player):
+        if player.get("name") == "You" or "memory" not in player:
+            raise InvalidStateError(f"{player.get('name', 'player')} has no NPC memory")
+        from npc_memory import MemoryValidationError, NPCMemory
+
+        try:
+            return NPCMemory.from_dict(player["memory"])
+        except MemoryValidationError as error:
+            raise InvalidStateError("NPC memory is malformed") from error
 
     def _strategy_rng(self, counter):
         game_id = self.state.get("game_id")
@@ -1092,6 +1112,36 @@ class PokerEngine:
             self.state["last_action_desc"] = (
                 f"Game Over! {winner} wins the tournament!"
             )
+        self._update_npc_memories_for_completed_hand()
+
+    def _update_npc_memories_for_completed_hand(self):
+        """Apply one public-only, RNG-free memory update per NPC and hand."""
+        if (
+            self.state.get("hand_count", 0) <= 0
+            or self.state.get("round") not in ("finished", "showdown")
+        ):
+            return
+
+        from npc_memory import decay_memory, update_memory
+        from state_views import public_events_for_hand
+
+        hand_count = self.state["hand_count"]
+        public_events = public_events_for_hand(self.state, hand_count)
+        for player in self.state.get("players", []):
+            if player.get("name") == "You" or "profile" not in player:
+                continue
+            memory = self._validated_npc_memory(player)
+            if memory.last_processed_hand == hand_count:
+                continue
+            if memory.last_processed_hand > hand_count:
+                raise InvalidStateError("NPC memory marker moved backwards")
+            updated = update_memory(
+                memory,
+                public_events,
+                observer=player["name"],
+            )
+            updated.last_processed_hand = hand_count
+            player["memory"] = decay_memory(updated).to_dict()
 
     def _start_next_hand(self):
         players = self.state["players"]
@@ -1435,6 +1485,7 @@ class PokerEngine:
             )
             for event_type, event_fields in deferred_finish_events:
                 self.append_event(event_type, **event_fields)
+            self._update_npc_memories_for_completed_hand()
             return
 
         # Check if betting round is settled
@@ -1454,6 +1505,8 @@ class PokerEngine:
         )
         for event_type, event_fields in deferred_street_events:
             self.append_event(event_type, **event_fields)
+        if self.state.get("round") in ("finished", "showdown"):
+            self._update_npc_memories_for_completed_hand()
 
     def betting_round_complete(self):
         actors = [player for player in self.state["players"] if self.can_act(player)]
@@ -1762,6 +1815,8 @@ class PokerEngine:
         self.state["last_action_desc"] = (
             f"Showdown completed. Winners: {', '.join(result['winners'])}."
         )
+        if deferred_events is None:
+            self._update_npc_memories_for_completed_hand()
         return result
 
 def main():

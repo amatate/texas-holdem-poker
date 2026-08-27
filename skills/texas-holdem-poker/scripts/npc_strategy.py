@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 
+from npc_memory import NPCMemory, effective_parameter
+
 
 class FrozenMapping(Mapping):
     """A recursively immutable mapping used inside strategy observations."""
@@ -214,7 +216,24 @@ def _ordered_legal_actions(observation):
 
 def action_weights(observation, profile, memory):
     """Return mixed-strategy weights for exactly the engine-legal actions."""
-    del memory  # Task 5 applies bounded public-memory adjustments.
+    typed_memory = NPCMemory.from_dict(memory)
+    effective = {
+        key: effective_parameter(
+            getattr(profile, key), key, typed_memory, profile.adaptation_rate
+        )
+        for key in (
+            "preflop_initiative",
+            "preflop_reraise",
+            "preflop_calling",
+            "position_sensitivity",
+            "postflop_initiative",
+            "delayed_action",
+            "weak_hand_pressure",
+            "draw_aggression",
+            "pressure_resistance",
+            "stack_pressure",
+        )
+    }
     context = build_context(observation)
     actions = _ordered_legal_actions(observation)
     weights = {action: 0.03 for action in actions}
@@ -228,36 +247,36 @@ def action_weights(observation, profile, memory):
     if observation.street == "preflop":
         if observation.prior_raise_count:
             if aggressive:
-                weights[aggressive] += profile.preflop_reraise * (
+                weights[aggressive] += effective["preflop_reraise"] * (
                     0.15 + 0.85 * context.hand_strength
                 )
             if passive:
-                weights[passive] += profile.preflop_calling * (
+                weights[passive] += effective["preflop_calling"] * (
                     0.20 + 0.80 * context.hand_strength
                 )
         else:
             position_bonus = (
-                context.position_score * profile.position_sensitivity * 0.55
+                context.position_score * effective["position_sensitivity"] * 0.55
             )
             if aggressive:
-                weights[aggressive] += profile.preflop_initiative * (
+                weights[aggressive] += effective["preflop_initiative"] * (
                     0.10 + 0.90 * context.hand_strength + position_bonus
                 )
             if passive:
-                weights[passive] += profile.preflop_calling * (
+                weights[passive] += effective["preflop_calling"] * (
                     0.25 + 0.65 * context.hand_strength
                 )
     else:
         if aggressive:
-            value_pressure = context.hand_strength * profile.postflop_initiative
-            draw_pressure = context.draw_strength * profile.draw_aggression
+            value_pressure = context.hand_strength * effective["postflop_initiative"]
+            draw_pressure = context.draw_strength * effective["draw_aggression"]
             weak_pressure = (
                 (1.0 - context.hand_strength)
-                * profile.weak_hand_pressure
+                * effective["weak_hand_pressure"]
                 * 0.45
             )
             initiative_pressure = (
-                profile.postflop_initiative * 0.25
+                effective["postflop_initiative"] * 0.25
                 if observation.had_initiative else 0.0
             )
             weights[aggressive] += (
@@ -265,18 +284,18 @@ def action_weights(observation, profile, memory):
             )
         if passive:
             slow_play = (
-                context.hand_strength * profile.delayed_action
-                + context.draw_strength * (1.0 - profile.draw_aggression) * 0.35
+                context.hand_strength * effective["delayed_action"]
+                + context.draw_strength * (1.0 - effective["draw_aggression"]) * 0.35
             )
             resistance = (
-                profile.pressure_resistance
+                effective["pressure_resistance"]
                 * (context.hand_strength + context.draw_strength * 0.45)
                 if observation.legal.to_call else 0.20
             )
             weights[passive] += slow_play + resistance
 
     if aggressive:
-        weights[aggressive] += short_stack * profile.stack_pressure * (
+        weights[aggressive] += short_stack * effective["stack_pressure"] * (
             0.15 + context.hand_strength * 0.35
         )
     if "fold" in weights:
@@ -347,9 +366,15 @@ def sample_raise_to(observation, profile, rng):
 
 def choose_action(observation, profile, memory, rng):
     raw = action_weights(observation, profile, memory)
+    effective_volatility = effective_parameter(
+        profile.volatility,
+        "volatility",
+        memory,
+        profile.adaptation_rate,
+    )
     noisy = {
         action: weight * rng.uniform(
-            1.0 - profile.volatility, 1.0 + profile.volatility
+            1.0 - effective_volatility, 1.0 + effective_volatility
         )
         for action, weight in raw.items()
     }

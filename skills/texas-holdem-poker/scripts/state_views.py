@@ -82,6 +82,14 @@ def _public_events(state):
     return events
 
 
+def public_events_for_hand(state, hand_count):
+    """Return a detached, allow-listed event slice for one completed hand."""
+    return [
+        event for event in _public_events(state)
+        if event.get("hand_count") == hand_count
+    ]
+
+
 def _guarded_showdown_results(state):
     if (
         state.get("finish_reason") != "showdown"
@@ -291,11 +299,7 @@ def npc_observation(state, npc_name, legal_actions):
         _project_fields(player, PUBLIC_PLAYER_FIELDS)
         for player in view["players"]
     )
-    current_events = tuple(
-        copy.deepcopy(event)
-        for event in view["events"]
-        if event.get("hand_count") == view.get("hand_count")
-    )
+    current_events = tuple(public_events_for_hand(state, view.get("hand_count")))
     own_cards = tuple(view["private"]["hole_cards"])
     if len(own_cards) != 2:
         raise ValueError("an NPC observation requires exactly two actor hole cards")
