@@ -20,6 +20,36 @@ class TestNPCProfiles(unittest.TestCase):
             for right in names[index + 1:]
         ))
 
+    def test_eight_player_table_has_seven_distinct_persistent_npc_profiles(self):
+        npc_names = [
+            "Alice", "Bob", "Casey", "Robin", "Drew", "Morgan", "Quinn",
+        ]
+        profiles = generate_profiles(npc_names, seed=106)
+
+        self.assertEqual(set(profiles), set(npc_names))
+        self.assertTrue(all(
+            profile_distance(profiles[left], profiles[right]) >= 0.20
+            for index, left in enumerate(npc_names)
+            for right in npc_names[index + 1:]
+        ))
+        for profile in profiles.values():
+            self.assertTrue(all(0.0 <= value <= 1.0 for value in profile.scalar_values()))
+            self.assertAlmostEqual(sum(profile.size_preference), 1.0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            engine = PokerEngine(state_file=Path(directory) / "state.json")
+            engine.init_game(["You", *npc_names], rng_seed=106)
+
+            self.assertTrue(all(
+                field not in engine.player_by_name("You")
+                for field in ("profile", "memory", "decision_traces")
+            ))
+            for name in npc_names:
+                player = engine.player_by_name(name)
+                self.assertEqual(player["profile"], profiles[name].to_dict())
+                self.assertEqual(player["memory"], {})
+                self.assertEqual(player["decision_traces"], [])
+
     def test_all_scalar_parameters_are_normalized(self):
         profiles = generate_profiles(["Alice", "Bob", "Casey"], seed=102)
 
