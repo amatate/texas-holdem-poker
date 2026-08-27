@@ -216,26 +216,41 @@ def _visible_hand_features(hole_cards, community_cards):
 
 def _position_for_player(state, player_name):
     players = state.get("players", [])
-    player_index = next(
+    live_indices = [
         index for index, player in enumerate(players)
-        if player.get("name") == player_name
+        if not player.get("eliminated", False)
+    ]
+    player_index = next(
+        index for index in live_indices if players[index].get("name") == player_name
     )
-    if player_index == state.get("dealer_button"):
+    if not live_indices:
+        raise ValueError("cannot assign a position without a live seat")
+
+    button = state.get("dealer_button", 0)
+    if button not in live_indices:
+        for offset in range(1, len(players) + 1):
+            candidate = (button + offset) % len(players)
+            if candidate in live_indices:
+                button = candidate
+                break
+    ordered_ring = [
+        live_indices[(live_indices.index(button) + offset) % len(live_indices)]
+        for offset in range(len(live_indices))
+    ]
+    if player_index == ordered_ring[0]:
         return "button"
-    if player_index == state.get("small_blind_index"):
+    if len(ordered_ring) == 2:
+        return "big_blind"
+    if player_index == ordered_ring[1]:
         return "small_blind"
-    if player_index == state.get("big_blind_index"):
+    if player_index == ordered_ring[2]:
         return "big_blind"
 
-    seat_count = len(players)
-    if seat_count <= 3:
-        return "middle"
-    button = state.get("dealer_button", 0)
-    offset = (player_index - button) % seat_count
-    if offset == seat_count - 1:
-        return "cutoff"
-    if offset == 3:
+    late_positions = ordered_ring[3:]
+    if len(late_positions) == 1 or player_index == late_positions[0]:
         return "utg"
+    if player_index == late_positions[-1]:
+        return "cutoff"
     return "middle"
 
 

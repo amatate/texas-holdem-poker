@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 
 from npc_strategy import LegalActions, NPCObservation, build_context
 from poker_engine import PokerEngine
-from state_views import npc_observation
+from state_views import _position_for_player, npc_observation
 
 
 def make_observation(**overrides):
@@ -112,6 +112,59 @@ class TestNPCObservation(unittest.TestCase):
             observation.stack = 1
         with self.assertRaises(FrozenInstanceError):
             context.pot_odds = 1.0
+
+    def test_nested_public_rows_are_immutable_and_to_dict_is_detached(self):
+        self.engine.state["event_log"] = [{
+            "event_id": 1,
+            "type": "street",
+            "hand_count": self.engine.state["hand_count"],
+            "street": "flop",
+            "community_cards": ["2s", "3h", "4d"],
+            "pot_total": 30,
+            "next_player": "Alice",
+        }]
+        before_chips = self.engine.player_by_name("Alice")["chips"]
+        before_cards = list(self.engine.state["event_log"][0]["community_cards"])
+        observation = npc_observation(
+            self.engine.state,
+            "Alice",
+            self.engine.legal_actions("Alice"),
+        )
+
+        with self.assertRaises(TypeError):
+            observation.public_players[1]["chips"] = -1
+        with self.assertRaises(TypeError):
+            observation.public_events[0]["community_cards"][0] = "As"
+
+        payload = observation.to_dict()
+        payload["public_players"][1]["chips"] = -1
+        payload["public_events"][0]["community_cards"][0] = "As"
+        self.assertEqual(self.engine.player_by_name("Alice")["chips"], before_chips)
+        self.assertEqual(self.engine.state["event_log"][0]["community_cards"], before_cards)
+        self.assertNotEqual(payload["public_players"][1]["chips"], observation.public_players[1]["chips"])
+        self.assertNotEqual(
+            payload["public_events"][0]["community_cards"][0],
+            observation.public_events[0]["community_cards"][0],
+        )
+
+    def test_positions_use_the_live_seat_ring_for_heads_up_and_eliminations(self):
+        heads_up = PokerEngine()
+        heads_up.init_game(["You", "Alice"], rng_seed=114)
+        heads_up.state["dealer_button"] = 1
+        heads_up.state["small_blind_index"] = 1
+        heads_up.state["big_blind_index"] = 0
+        self.assertEqual(_position_for_player(heads_up.state, "Alice"), "button")
+        self.assertEqual(_position_for_player(heads_up.state, "You"), "big_blind")
+
+        ring = PokerEngine()
+        ring.init_game(["You", "Alice", "Bob", "Casey", "Drew", "Evan"], rng_seed=115)
+        ring.state["dealer_button"] = 0
+        ring.player_by_name("Alice")["eliminated"] = True
+        self.assertEqual(_position_for_player(ring.state, "You"), "button")
+        self.assertEqual(_position_for_player(ring.state, "Bob"), "small_blind")
+        self.assertEqual(_position_for_player(ring.state, "Casey"), "big_blind")
+        self.assertEqual(_position_for_player(ring.state, "Drew"), "utg")
+        self.assertEqual(_position_for_player(ring.state, "Evan"), "cutoff")
 
     def test_context_derives_position_stack_and_price(self):
         observation = make_observation(
