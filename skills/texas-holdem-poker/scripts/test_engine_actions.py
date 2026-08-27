@@ -222,10 +222,18 @@ class TestOrderAndStreetProgression(unittest.TestCase):
                 ("street", None),
                 ("street", None),
                 ("street", None),
+                ("showdown_player", None),
+                ("showdown_player", None),
+                ("showdown_player", None),
+                ("pot_award", None),
+                ("hand_finished", None),
             ],
         )
         self.assertEqual(
-            [event["next_player"] for event in engine.state["event_log"]],
+            [
+                event["next_player"] for event in engine.state["event_log"]
+                if event["type"] in ("action", "street")
+            ],
             [None, None, None, None],
         )
         engine.validate_invariants()

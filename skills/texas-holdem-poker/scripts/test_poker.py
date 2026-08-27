@@ -197,9 +197,13 @@ class TestPokerEngine(unittest.TestCase):
         
         self.engine.state["players"][2]["total_bet_in_hand"] = 200
         self.engine.state["players"][2]["chips"] = 800
+
+        for player in self.engine.state["players"]:
+            player["current_bet"] = 0
         
         # Pot is 500
         self.engine.state["pot"] = 500
+        self.engine.state["initial_total_chips"] = 1300
         self.engine.state["round"] = "showdown"
         
         self.engine.execute_showdown()

@@ -9,6 +9,30 @@ from pathlib import Path
 from poker_engine import PokerEngine
 
 
+def configure_showdown_state(
+    engine, contributions, hole_cards, community_cards, dealer_button=0
+):
+    names = list(contributions)
+    engine.init_game(names, rng_seed=20, dealer_button=dealer_button)
+    engine.state.update(
+        round="showdown",
+        community_cards=list(community_cards),
+        pot=sum(contributions.values()),
+        current_player=-1,
+    )
+    for player in engine.state["players"]:
+        invested = contributions[player["name"]]
+        player.update(
+            hole_cards=list(hole_cards[player["name"]]),
+            chips=1000 - invested,
+            current_bet=0,
+            total_bet_in_hand=invested,
+            folded=False,
+            all_in=invested == 1000,
+        )
+    engine.state["initial_total_chips"] = len(names) * 1000
+
+
 class TestSchemaV2(unittest.TestCase):
     def test_new_game_has_replay_and_session_metadata(self):
         engine = PokerEngine()
@@ -174,3 +198,168 @@ class TestPersistenceAndHistory(unittest.TestCase):
         community_cards.append("Js")
 
         self.assertEqual(event["community_cards"], ["As", "Ks", "Qs"])
+
+
+class TestPotAccounting(unittest.TestCase):
+    def test_pot_total_includes_unsettled_street_bets(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=21, dealer_button=0)
+
+        self.assertEqual(engine.pot_total(), 15)
+
+    def test_uncalled_excess_is_returned_before_side_pots(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 500, "Alice": 300, "Bob": 100},
+            hole_cards={
+                "You": ["As", "Ks"],
+                "Alice": ["Qc", "Qh"],
+                "Bob": ["2c", "2d"],
+            },
+            community_cards=["Qs", "Js", "10s", "3c", "4d"],
+        )
+
+        result = engine.execute_showdown()
+
+        self.assertEqual(result["uncalled_returns"], {"You": 200})
+        self.assertEqual(
+            result["gross_payouts"], {"You": 900, "Alice": 0, "Bob": 0}
+        )
+        self.assertEqual(sum(result["gross_payouts"].values()), 900)
+        self.assertEqual(
+            result["net_results"], {"You": 400, "Alice": -300, "Bob": -100}
+        )
+        self.assertEqual(engine.state["gross_payouts"], result["gross_payouts"])
+
+    def test_split_pot_odd_chip_follows_button_order(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 5, "Alice": 5, "Bob": 5},
+            hole_cards={
+                "You": ["Ah", "2c"],
+                "Alice": ["Ad", "3c"],
+                "Bob": ["Kc", "Qd"],
+            },
+            community_cards=["9s", "9h", "5d", "6d", "7c"],
+            dealer_button=2,
+        )
+
+        result = engine.execute_showdown()
+
+        self.assertEqual(result["gross_payouts"]["You"], 8)
+        self.assertEqual(result["gross_payouts"]["Alice"], 7)
+        self.assertEqual(result["side_pots"][0]["payouts"], {"You": 8, "Alice": 7})
+
+    def test_folded_contribution_stays_in_pot_but_folded_player_is_ineligible(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 100, "Alice": 100, "Bob": 100},
+            hole_cards={
+                "You": ["As", "Ks"],
+                "Alice": ["Qc", "Qh"],
+                "Bob": ["2c", "2d"],
+            },
+            community_cards=["Qs", "Js", "10s", "3c", "4d"],
+        )
+        engine.player_by_name("Bob")["folded"] = True
+
+        result = engine.execute_showdown()
+
+        self.assertEqual(result["side_pots"][0]["contributors"], ["You", "Alice", "Bob"])
+        self.assertEqual(result["side_pots"][0]["eligible"], ["You", "Alice"])
+        self.assertEqual(result["gross_payouts"], {"You": 300, "Alice": 0, "Bob": 0})
+        revealed = [
+            event["player"] for event in engine.state["event_log"]
+            if event["type"] == "showdown_player"
+        ]
+        self.assertNotIn("Bob", revealed)
+
+    def test_more_than_one_side_pot_can_have_different_winners(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 50, "Alice": 100, "Bob": 200, "Carol": 200},
+            hole_cards={
+                "You": ["As", "Ks"],
+                "Alice": ["Qc", "Qh"],
+                "Bob": ["2c", "2d"],
+                "Carol": ["7c", "6h"],
+            },
+            community_cards=["Qs", "Js", "10s", "3c", "4d"],
+        )
+
+        result = engine.execute_showdown()
+
+        self.assertEqual([pot["amount"] for pot in result["side_pots"]], [200, 150, 200])
+        self.assertEqual(
+            [pot["winners"] for pot in result["side_pots"]],
+            [["You"], ["Alice"], ["Bob"]],
+        )
+        self.assertEqual(
+            result["gross_payouts"],
+            {"You": 200, "Alice": 150, "Bob": 200, "Carol": 0},
+        )
+        self.assertEqual(sum(result["gross_payouts"].values()), 550)
+
+    def test_showdown_events_follow_return_reveal_award_finish_order(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 500, "Alice": 300, "Bob": 100},
+            hole_cards={
+                "You": ["As", "Ks"],
+                "Alice": ["Qc", "Qh"],
+                "Bob": ["2c", "2d"],
+            },
+            community_cards=["Qs", "Js", "10s", "3c", "4d"],
+        )
+
+        engine.execute_showdown()
+
+        self.assertEqual(
+            [event["type"] for event in engine.state["event_log"]],
+            [
+                "uncalled_return",
+                "showdown_player", "showdown_player", "showdown_player",
+                "pot_award", "pot_award",
+                "hand_finished",
+            ],
+        )
+        self.assertFalse(any("hole_cards" in event for event in engine.state["event_log"]))
+        self.assertEqual(engine.state["event_log"][-1]["pot_total"], 0)
+
+    def test_all_others_folded_records_payout_without_revealing_cards(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice"], rng_seed=23, dealer_button=0)
+
+        engine.process_action("You", "fold")
+
+        self.assertEqual(engine.state["finish_reason"], "all_others_folded")
+        self.assertEqual(
+            [event["type"] for event in engine.state["event_log"]],
+            ["action", "uncalled_return", "pot_award", "hand_finished"],
+        )
+        self.assertNotIn("showdown_results", engine.state)
+        self.assertFalse(any("hole_cards" in event for event in engine.state["event_log"]))
+        self.assertEqual(engine.state["gross_payouts"], {"You": 0, "Alice": 15})
+        with redirect_stdout(io.StringIO()) as output:
+            engine.print_state_json()
+        public_players = json.loads(output.getvalue())["public"]["players"]
+        self.assertNotIn("hole_cards", next(p for p in public_players if p["name"] == "Alice"))
+
+    def test_structured_payouts_preserve_integer_chip_invariant(self):
+        engine = PokerEngine()
+        configure_showdown_state(
+            engine,
+            contributions={"You": 5, "Alice": 5},
+            hole_cards={"You": ["As", "Ks"], "Alice": ["Qc", "Qh"]},
+            community_cards=["Qs", "Js", "10s", "3c", "4d"],
+        )
+        engine.execute_showdown()
+        engine.state["gross_payouts"]["You"] = 10.0
+
+        with self.assertRaisesRegex(ValueError, "integer"):
+            engine.validate_invariants()

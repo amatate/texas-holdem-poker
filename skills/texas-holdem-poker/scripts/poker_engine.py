@@ -300,6 +300,15 @@ class PokerEngine:
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 self._require_integer(player.get(field, 0), field)
+        for field in (
+            "gross_payouts", "invested", "uncalled_returns", "net_results",
+        ):
+            for player_name, amount in state.get(field, {}).items():
+                self._require_integer(amount, f"{field} for {player_name}")
+        for side_pot in state.get("side_pots", []):
+            self._require_integer(side_pot.get("amount"), "side pot amount")
+            for player_name, amount in side_pot.get("payouts", {}).items():
+                self._require_integer(amount, f"side pot payout for {player_name}")
 
         total_chips = sum(player.get("chips", 0) for player in players)
         total_bets = sum(player.get("current_bet", 0) for player in players)
@@ -388,8 +397,9 @@ class PokerEngine:
                 "eliminated": p.get("eliminated", False),
                 "last_action": p.get("last_action", "")
             }
-            # Reveal hole cards if player is 'You' or if it is Showdown
-            if p["name"] == "You" or round_name in ("showdown", "finished"):
+            # Folded hands stay private.  Completed showdown cards are guarded by
+            # the explicit finish reason rather than the generic "finished" round.
+            if p["name"] == "You" or self.state.get("finish_reason") == "showdown":
                 p_info["hole_cards"] = p["hole_cards"]
             public_players.append(p_info)
 
@@ -406,7 +416,7 @@ class PokerEngine:
         }
 
         # Showdown additions
-        if round_name in ("showdown", "finished") and "showdown_results" in self.state:
+        if self.state.get("finish_reason") == "showdown" and "showdown_results" in self.state:
             public_state["showdown_results"] = self.state["showdown_results"]
 
         # Calculate current hand rank for all players (only if they are active)
@@ -548,7 +558,11 @@ class PokerEngine:
     def _start_next_hand(self):
         players = self.state["players"]
         self.archive_hand_summary()
-        self.state.pop("showdown_results", None)
+        for settlement_field in (
+            "showdown_results", "finish_reason", "gross_payouts", "invested",
+            "uncalled_returns", "net_results", "side_pots", "winners",
+        ):
+            self.state.pop(settlement_field, None)
         
         # Check if players are eliminated
         active_count = 0
@@ -844,18 +858,17 @@ class PokerEngine:
         # Check if hand immediately ends because only one player is left
         active_players = [p for p in players if not p["folded"] and not p["eliminated"]]
         if len(active_players) == 1:
-            # Single remaining player wins the pot
             winner = active_players[0]
-            pot = self.state["pot"] + sum(p["current_bet"] for p in players)
-            winner["chips"] += pot
-            self.state["pot"] = 0
-            # Reset current bets
-            for p in players:
-                p["current_bet"] = 0
-            self.state.pop("showdown_results", None)
-            self.state["round"] = "finished"
-            self.state["current_player"] = -1
-            self.state["last_action_desc"] += f" Everyone else folded. {winner['name']} wins the pot of {pot}."
+            deferred_finish_events = []
+            result = self._settle_contributions(
+                eligible_names=[winner["name"]],
+                finish_reason="all_others_folded",
+                deferred_events=deferred_finish_events,
+            )
+            self.state["last_action_desc"] = (
+                f"{action_desc} Everyone else folded. {winner['name']} wins "
+                f"{result['gross_payouts'][winner['name']]} chips."
+            )
             self.append_event(
                 player=player_name,
                 action=action_type,
@@ -866,6 +879,8 @@ class PokerEngine:
                 pot_total=pot_after_action,
                 next_player=self.get_current_player_name(),
             )
+            for event_type, event_fields in deferred_finish_events:
+                self.append_event(event_type, **event_fields)
             return
 
         # Check if betting round is settled
@@ -883,8 +898,8 @@ class PokerEngine:
             pot_total=pot_after_action,
             next_player=self.get_current_player_name(),
         )
-        for street_event in deferred_street_events:
-            self.append_event("street", **street_event)
+        for event_type, event_fields in deferred_street_events:
+            self.append_event(event_type, **event_fields)
 
     def betting_round_complete(self):
         actors = [player for player in self.state["players"] if self.can_act(player)]
@@ -927,14 +942,14 @@ class PokerEngine:
                 )
                 self.reset_betting_round()
             self.state["round"] = "showdown"
-            self.execute_showdown()
+            self.execute_showdown(deferred_events=deferred_street_events)
             return
 
         if curr_round in ("preflop", "flop", "turn"):
             self.deal_next_street(curr_round, deferred_street_events)
         elif curr_round == "river":
             self.state["round"] = "showdown"
-            self.execute_showdown()
+            self.execute_showdown(deferred_events=deferred_street_events)
 
     def deal_next_street(self, current_street, deferred_street_events=None, auto_runout=False):
         deck = self.state["deck"]
@@ -964,134 +979,231 @@ class PokerEngine:
         if deferred_street_events is None:
             self.append_event("street", **street_event)
         else:
-            deferred_street_events.append(street_event)
+            deferred_street_events.append(("street", street_event))
         return next_street
 
     def find_first_active_player_postflop(self):
         _small_blind, _big_blind, _preflop_first, postflop_first = self.position_indices()
         return self.first_eligible_index(postflop_first)
 
-    def execute_showdown(self):
-        players = self.state["players"]
-        community = self.state["community_cards"]
-        pot = self.state["pot"]
-        
-        # Get active, non-folded players
-        active_players = [p for p in players if not p["folded"] and not p["eliminated"]]
-        
-        # Evaluate hand for each active player
-        player_scores = {}
-        for p in active_players:
-            score = evaluate_7_card_hand(p["hole_cards"], community)
-            player_scores[p["name"]] = score
-
-        # Sort scores to figure out rank
-        # We need to distribute chips correctly, respecting side pots.
-        # Side pot algorithm:
-        # 1. We know each player's total_bet_in_hand
-        # 2. Iterate and split pot into side pots based on player contributions.
-        showdown_results = []
-        payouts = {p["name"]: 0 for p in players}
-        
-        # Save a copy of player contributions for evaluation
-        contributions = {p["name"]: p["total_bet_in_hand"] for p in players}
-        
-        # While there are chips in play in the contributions:
-        # We find the smallest contribution of any player who is active/folded (but not eliminated with 0 bet).
-        # We group contributions, find the winners among eligible active players, and distribute.
-        remaining_pot = pot
-        
-        while sum(contributions.values()) > 0:
-            # Find the active players who have a contribution > 0
-            contrib_players = [name for name, contrib in contributions.items() if contrib > 0]
-            if not contrib_players:
-                break
-                
-            # Find the minimum contribution in this tier
-            min_contrib = min(contributions[name] for name in contrib_players)
-            
-            # Create a sub-pot for this tier
-            tier_pot = 0
-            tier_contributors = []
-            for name in contributions.keys():
-                contrib = contributions[name]
-                take = min(min_contrib, contrib)
-                tier_pot += take
-                contributions[name] -= take
-                if take > 0:
-                    tier_contributors.append(name)
-            
-            # Eligible players to win this tier pot are active players in this tier (non-folded)
-            eligible_winners = [name for name in tier_contributors if name in player_scores]
-            
-            if not eligible_winners:
-                # If no active player is eligible (e.g. they all folded, which shouldn't happen for the last player,
-                # but could happen if someone folded and only all-in players are active),
-                # refund the pot to the contributors
-                for name in tier_contributors:
-                    payouts[name] += min_contrib # simple refund
-                continue
-                
-            # Determine the winner(s) among eligible players
-            best_score = None
-            winners = []
-            for name in eligible_winners:
-                score = player_scores[name]
-                if best_score is None or score > best_score:
-                    best_score = score
-                    winners = [name]
-                elif score == best_score:
-                    winners.append(name)
-            
-            # Distribute tier pot to winner(s)
-            split_share = tier_pot // len(winners)
-            remainder = tier_pot % len(winners)
-            
-            for i, winner_name in enumerate(winners):
-                payouts[winner_name] += split_share
-                if i == 0:
-                    payouts[winner_name] += remainder # Give remainder to first winner
-                    
-        # Apply payouts
-        for name, amount in payouts.items():
-            for p in players:
-                if p["name"] == name:
-                    p["chips"] += amount
-
-        # Build showdown results for display
-        for p in active_players:
-            score = player_scores[p["name"]]
-            rank_name = get_hand_rank_name(score[0])
-            showdown_results.append({
-                "name": p["name"],
-                "hole_cards": p["hole_cards"],
-                "hand_rank_name": rank_name,
-                "won_chips": payouts[p["name"]],
-                "score_repr": str(score)
+    def build_side_pots(self, contributions, eligible_names):
+        levels = sorted({amount for amount in contributions.values() if amount > 0})
+        previous = 0
+        pots = []
+        eligible_names = set(eligible_names)
+        for level in levels:
+            contributors = [
+                name for name, amount in contributions.items() if amount >= level
+            ]
+            amount = (level - previous) * len(contributors)
+            eligible = [name for name in contributors if name in eligible_names]
+            pots.append({
+                "amount": amount,
+                "contributors": contributors,
+                "eligible": eligible,
             })
+            previous = level
+        return pots
 
-        # Add players who folded but spent chips
-        for p in players:
-            if p["folded"] and not p["eliminated"] and payouts.get(p["name"], 0) > 0:
-                showdown_results.append({
-                    "name": p["name"],
-                    "hole_cards": p["hole_cards"],
-                    "hand_rank_name": "Folded",
-                    "won_chips": payouts[p["name"]],
-                    "score_repr": ""
-                })
+    def _names_left_of_button(self, names):
+        seats = {
+            player["name"]: index for index, player in enumerate(self.state["players"])
+        }
+        button = self.state.get("dealer_button", 0)
+        seat_count = len(self.state["players"])
+        return sorted(names, key=lambda name: (seats[name] - button - 1) % seat_count)
 
-        self.state["showdown_results"] = showdown_results
+    @staticmethod
+    def _remove_uncalled_excess(contributions):
+        adjusted = dict(contributions)
+        positive = [
+            (amount, name) for name, amount in contributions.items() if amount > 0
+        ]
+        if not positive:
+            return {}, adjusted
+
+        highest = max(amount for amount, _name in positive)
+        highest_names = [name for amount, name in positive if amount == highest]
+        if len(highest_names) != 1:
+            return {}, adjusted
+
+        owner = highest_names[0]
+        second_highest = max(
+            (amount for amount, name in positive if name != owner), default=0
+        )
+        excess = highest - second_highest
+        if excess <= 0:
+            return {}, adjusted
+        adjusted[owner] -= excess
+        return {owner: excess}, adjusted
+
+    def _allocate_side_pots(self, side_pots, player_scores=None):
+        for pot in side_pots:
+            eligible = pot["eligible"]
+            if not eligible:
+                raise ValueError("contested pot has no eligible player")
+            if player_scores is None:
+                if len(eligible) != 1:
+                    raise ValueError("fold settlement must have one eligible player")
+                winners = eligible
+            else:
+                best_score = max(player_scores[name] for name in eligible)
+                winners = [
+                    name for name in eligible if player_scores[name] == best_score
+                ]
+
+            winners = self._names_left_of_button(winners)
+            share, remainder = divmod(pot["amount"], len(winners))
+            payouts = {
+                winner: share + (1 if index < remainder else 0)
+                for index, winner in enumerate(winners)
+            }
+            pot["winners"] = winners
+            pot["payouts"] = payouts
+
+    def _emit_or_defer(self, event_type, deferred_events, **fields):
+        if deferred_events is None:
+            self.append_event(event_type, **fields)
+        else:
+            deferred_events.append((event_type, copy.deepcopy(fields)))
+
+    def _settle_contributions(
+        self, *, eligible_names, finish_reason, player_scores=None,
+        deferred_events=None,
+    ):
+        players = self.state["players"]
+        invested = {
+            player["name"]: player["total_bet_in_hand"] for player in players
+        }
+        for name, amount in invested.items():
+            self._require_integer(amount, f"contribution for {name}")
+            if amount < 0:
+                raise ValueError(f"negative contribution for {name}")
+
+        total_invested = sum(invested.values())
+        if self.pot_total() != total_invested:
+            raise ValueError("pot total does not match player contributions")
+
+        uncalled_returns, contested = self._remove_uncalled_excess(invested)
+        side_pots = self.build_side_pots(contested, eligible_names)
+        self._allocate_side_pots(side_pots, player_scores=player_scores)
+
+        gross_payouts = {player["name"]: 0 for player in players}
+        for name, amount in uncalled_returns.items():
+            gross_payouts[name] += amount
+        for pot in side_pots:
+            for name, amount in pot["payouts"].items():
+                gross_payouts[name] += amount
+
+        if sum(gross_payouts.values()) != total_invested:
+            raise AssertionError("gross payouts must equal all contributions")
+
+        winners = []
+        for pot in side_pots:
+            for name in pot["winners"]:
+                if name not in winners:
+                    winners.append(name)
+        result = {
+            "gross_payouts": gross_payouts,
+            "invested": invested,
+            "uncalled_returns": uncalled_returns,
+            "net_results": {
+                name: gross_payouts[name] - amount
+                for name, amount in invested.items()
+            },
+            "side_pots": side_pots,
+            "winners": winners,
+        }
+
+        # Consolidating unsettled street bets into pot keeps settlement events
+        # auditable against one decreasing pot total.
+        for player in players:
+            player["current_bet"] = 0
+        self.state["pot"] = total_invested
+
+        for name in self._names_left_of_button(uncalled_returns):
+            amount = uncalled_returns[name]
+            player = self.player_by_name(name)
+            player["chips"] += amount
+            self.state["pot"] -= amount
+            self._emit_or_defer(
+                "uncalled_return", deferred_events,
+                player=name,
+                amount=amount,
+                stack_after=player["chips"],
+                pot_total=self.state["pot"],
+            )
+
+        if finish_reason == "showdown":
+            for name in self._names_left_of_button(eligible_names):
+                score = player_scores[name]
+                self._emit_or_defer(
+                    "showdown_player", deferred_events,
+                    player=name,
+                    hand_rank_name=get_hand_rank_name(score[0]),
+                    score_repr=str(score),
+                )
+
+        for pot in side_pots:
+            for name, amount in pot["payouts"].items():
+                player = self.player_by_name(name)
+                player["chips"] += amount
+                self.state["pot"] -= amount
+                self._emit_or_defer(
+                    "pot_award", deferred_events,
+                    player=name,
+                    amount=amount,
+                    stack_after=player["chips"],
+                    pot_total=self.state["pot"],
+                )
+
+        if self.state["pot"] != 0:
+            raise AssertionError("settlement did not award the full pot")
+
         self.state["round"] = "finished"
         self.state["current_player"] = -1
-        
-        # Clear bets
-        for p in players:
-            p["current_bet"] = 0
-            
-        winner_names = [r["name"] for r in showdown_results if r["won_chips"] > 0]
-        self.state["last_action_desc"] = f"Showdown completed. Winners: {', '.join(winner_names)}."
-        self.state["pot"] = 0
+        self.state["finish_reason"] = finish_reason
+        for field, value in result.items():
+            self.state[field] = copy.deepcopy(value)
+        self._emit_or_defer(
+            "hand_finished", deferred_events,
+            winners=winners,
+            pot_total=0,
+        )
+        return result
+
+    def execute_showdown(self, deferred_events=None):
+        players = self.state["players"]
+        community = self.state["community_cards"]
+        active_players = [
+            player for player in players
+            if not player["folded"] and not player["eliminated"]
+        ]
+        player_scores = {
+            player["name"]: evaluate_7_card_hand(player["hole_cards"], community)
+            for player in active_players
+        }
+        result = self._settle_contributions(
+            eligible_names=[player["name"] for player in active_players],
+            finish_reason="showdown",
+            player_scores=player_scores,
+            deferred_events=deferred_events,
+        )
+
+        self.state["showdown_results"] = [
+            {
+                "name": player["name"],
+                "hole_cards": list(player["hole_cards"]),
+                "hand_rank_name": get_hand_rank_name(player_scores[player["name"]][0]),
+                "won_chips": result["gross_payouts"][player["name"]],
+                "score_repr": str(player_scores[player["name"]]),
+            }
+            for player in active_players
+        ]
+        self.state["last_action_desc"] = (
+            f"Showdown completed. Winners: {', '.join(result['winners'])}."
+        )
+        return result
 
 def main():
     engine = PokerEngine()
