@@ -188,6 +188,8 @@ _ACTION_ORDER = ("fold", "check", "call", "raise", "all_in")
 
 def _ordered_legal_actions(observation):
     legal = set(observation.legal.actions)
+    if observation.legal.to_call == 0 and "check" in legal:
+        legal.discard("fold")
     return tuple(action for action in _ACTION_ORDER if action in legal)
 
 

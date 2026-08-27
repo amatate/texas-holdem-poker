@@ -278,6 +278,16 @@ class PokerEngine:
         digest = hashlib.sha256(str(replay_identity).encode("utf-8")).digest()
         return int.from_bytes(digest[:16], "big")
 
+    @staticmethod
+    def _derive_migration_game_id(state):
+        canonical_state = json.dumps(
+            state, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        digest = hashlib.sha256(
+            f"poker-v2-migrated-game:{canonical_state}".encode("utf-8")
+        ).hexdigest()
+        return f"migrated-{digest[:32]}"
+
     def _consume_rng(self, state=None):
         state = self.state if state is None else state
         seed = state.get("rng_seed")
@@ -378,7 +388,8 @@ class PokerEngine:
             state["rng_seed"] = self._derive_migration_seed(state)
         state.setdefault("rng_counter", max(0, state.get("hand_count", 0)))
         state.setdefault("strategy_rng_counter", 0)
-        state.setdefault("game_id", str(uuid4()))
+        if state.get("game_id") is None:
+            state["game_id"] = self._derive_migration_game_id(state)
         state.setdefault("event_log", [])
         state.setdefault("hand_summaries", [])
         state.setdefault("hand_start_stacks", {})
@@ -400,6 +411,11 @@ class PokerEngine:
             player.setdefault("profile", generated_profiles[player["name"]].to_dict())
             player.setdefault("memory", {})
             player.setdefault("decision_traces", [])
+            if type(player["decision_traces"]) is not list:
+                raise InvalidStateError("decision_traces must be a list")
+            player["decision_traces"] = copy.deepcopy(
+                player["decision_traces"][-200:]
+            )
         if (
             "showdown_snapshot" not in state
             and state.get("finish_reason") == "showdown"
@@ -541,6 +557,11 @@ class PokerEngine:
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 self._require_integer(player.get(field, 0), field)
+            decision_traces = player.get("decision_traces", [])
+            if type(decision_traces) is not list:
+                raise InvalidStateError("decision_traces must be a list")
+            if len(decision_traces) > 200:
+                raise InvalidStateError("decision_traces must contain at most 200 entries")
         for field in (
             "gross_payouts", "invested", "uncalled_returns", "net_results",
         ):
@@ -832,7 +853,10 @@ class PokerEngine:
         if not isinstance(decision, NPCDecision):
             raise InvalidActionError("NPC decision has an invalid type")
         legal = self.legal_actions(player_name)
-        if decision.action not in legal["actions"]:
+        strategy_actions = set(legal["actions"])
+        if legal["to_call"] == 0 and "check" in strategy_actions:
+            strategy_actions.discard("fold")
+        if decision.action not in strategy_actions:
             raise InvalidActionError(
                 f"Action {decision.action} is not legal for {player_name}."
             )
@@ -846,18 +870,25 @@ class PokerEngine:
         trace = decision.private_trace
         if type(trace) is not dict:
             raise InvalidActionError("NPC private trace must be an object")
+        reserved_trace_fields = {
+            "player", "hand_count", "street", "action", "amount",
+            "counter", "strategy_rng_counter",
+        }
+        if reserved_trace_fields.intersection(trace):
+            raise InvalidActionError("NPC private trace contains reserved audit fields")
         weights = trace.get("weights")
         draw = trace.get("draw")
         if (
             type(weights) is not dict
             or decision.action not in weights
-            or set(weights) - set(legal["actions"])
+            or set(weights) != strategy_actions
             or any(
                 type(value) not in (int, float)
                 or not math.isfinite(value)
                 or value < 0.0
                 for value in weights.values()
             )
+            or weights.get(decision.action, 0.0) <= 0.0
             or not math.isclose(sum(weights.values()), 1.0)
             or type(draw) not in (int, float)
             or not math.isfinite(draw)
@@ -880,18 +911,31 @@ class PokerEngine:
             player = self._validate_npc_decision(
                 player_name, decision, expected_counter
             )
-            trace = {
-                "hand_count": self.state.get("hand_count", 0),
-                "street": self.state.get("round"),
-                "action": decision.action,
-                "amount": decision.amount,
-                **copy.deepcopy(decision.private_trace),
-            }
+            event_count = len(self.state.get("event_log", []))
             self._process_action(
                 player_name,
                 decision.action,
                 decision.amount if decision.amount is not None else 0,
             )
+            public_action = next(
+                (
+                    event for event in self.state.get("event_log", [])[event_count:]
+                    if event.get("type") == "action"
+                    and event.get("player") == player_name
+                ),
+                None,
+            )
+            if public_action is None:
+                raise InvalidStateError("NPC action did not produce a public action event")
+            trace = {
+                **copy.deepcopy(decision.private_trace),
+                "player": public_action["player"],
+                "hand_count": public_action["hand_count"],
+                "street": public_action["street"],
+                "action": public_action["action"],
+                "amount": public_action["amount_added"],
+                "strategy_rng_counter": expected_counter,
+            }
             traces = player.setdefault("decision_traces", [])
             traces.append(trace)
             player["decision_traces"] = traces[-200:]

@@ -270,6 +270,14 @@ def _is_raise_action(action):
     return action in {"raise", "all_in_raise", "all_in_raise_short"}
 
 
+def _latest_aggressive_actor(action_events):
+    """Return the owner of the most recent initiative-changing action."""
+    for event in reversed(action_events):
+        if _is_raise_action(event.get("action")):
+            return event.get("player")
+    return None
+
+
 def npc_observation(state, npc_name, legal_actions):
     """Build the exact privacy-safe decision input for one NPC.
 
@@ -295,6 +303,7 @@ def npc_observation(state, npc_name, legal_actions):
         own_cards, tuple(view.get("community_cards", []))
     )
     action_events = [event for event in current_events if event.get("type") == "action"]
+    initiative_actor = _latest_aggressive_actor(action_events)
     return NPCObservation(
         actor=npc_name,
         hole_cards=own_cards,
@@ -308,10 +317,7 @@ def npc_observation(state, npc_name, legal_actions):
         big_blind=10,
         hand_strength=hand_strength,
         draw_strength=draw_strength,
-        had_initiative=any(
-            event.get("player") == npc_name and _is_raise_action(event.get("action"))
-            for event in action_events
-        ),
+        had_initiative=initiative_actor == npc_name,
         prior_raise_count=sum(
             _is_raise_action(event.get("action")) for event in action_events
         ),
