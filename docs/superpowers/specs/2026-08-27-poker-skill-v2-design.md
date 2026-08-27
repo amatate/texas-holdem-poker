@@ -1,7 +1,8 @@
 # Texas Hold'em Skill V2 设计
 
 日期：2026-08-27  
-状态：待用户审阅  
+状态：已批准（2026-08-27）
+
 仓库：`amatate/texas-holdem-poker`  
 上游：`Alexzjt/texas-holdem-poker`
 
