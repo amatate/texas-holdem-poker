@@ -820,7 +820,7 @@ class TestEngineHardening(unittest.TestCase):
             },
         )
 
-    def test_wrong_player_error_does_not_advertise_legal_actions(self):
+    def test_wrong_player_error_returns_current_actor_legal_actions(self):
         engine = PokerEngine()
         engine.init_game(["You", "Alice", "Bob"], rng_seed=42)
         actor = engine.get_current_player_name()
@@ -832,8 +832,84 @@ class TestEngineHardening(unittest.TestCase):
         result = engine.try_action(wrong_player, "fold")
 
         self.assertIs(result["ok"], False)
-        self.assertIsNone(result["legal_actions"])
+        self.assertEqual(result["error"]["code"], "INVALID_ACTION")
+        self.assertTrue(result["retryable"])
+        self.assertEqual(result["legal_actions"], engine.legal_actions(actor))
         self.assertEqual(engine.get_current_player_name(), actor)
+
+    def test_corrupt_state_error_is_nonretryable_without_legal_action_lookup(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=45)
+        actor = engine.get_current_player_name()
+        engine.state["deck"][0] = "bad-card"
+        real_legal_actions = engine.legal_actions
+        legal_action_calls = 0
+
+        def count_legal_actions(player_name):
+            nonlocal legal_action_calls
+            legal_action_calls += 1
+            return real_legal_actions(player_name)
+
+        engine.legal_actions = count_legal_actions
+        result = engine.try_action(actor, "call")
+
+        self.assertEqual(result["error"]["code"], "INVALID_STATE")
+        self.assertFalse(result["retryable"])
+        self.assertIsNone(result["legal_actions"])
+        self.assertEqual(legal_action_calls, 0)
+
+    def test_persistence_error_is_nonretryable_without_error_path_legal_lookup(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=46)
+        actor = engine.get_current_player_name()
+        real_legal_actions = engine.legal_actions
+        legal_action_calls = 0
+
+        def count_legal_actions(player_name):
+            nonlocal legal_action_calls
+            legal_action_calls += 1
+            return real_legal_actions(player_name)
+
+        def reject_save(_state=None):
+            raise OSError("disk unavailable")
+
+        engine.legal_actions = count_legal_actions
+        engine.save_state_atomic = reject_save
+        try:
+            result = engine.try_action(actor, "call")
+        except Exception as error:
+            self.fail(f"try_action leaked persistence error: {error!r}")
+
+        self.assertEqual(result["error"]["code"], "PERSISTENCE_ERROR")
+        self.assertFalse(result["retryable"])
+        self.assertIsNone(result["legal_actions"])
+        self.assertEqual(legal_action_calls, 1)
+
+    def test_internal_error_is_nonretryable_without_legal_action_lookup(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=47)
+        actor = engine.get_current_player_name()
+        legal_action_calls = 0
+
+        def count_legal_actions(_player_name):
+            nonlocal legal_action_calls
+            legal_action_calls += 1
+            return {}
+
+        def fail_internally(*_args, **_kwargs):
+            raise RuntimeError("injected internal failure")
+
+        engine.legal_actions = count_legal_actions
+        engine.process_action = fail_internally
+        try:
+            result = engine.try_action(actor, "call")
+        except Exception as error:
+            self.fail(f"try_action leaked internal error: {error!r}")
+
+        self.assertEqual(result["error"]["code"], "INTERNAL_ERROR")
+        self.assertFalse(result["retryable"])
+        self.assertIsNone(result["legal_actions"])
+        self.assertEqual(legal_action_calls, 0)
 
     def test_success_returns_player_view_without_raw_state(self):
         engine = PokerEngine()

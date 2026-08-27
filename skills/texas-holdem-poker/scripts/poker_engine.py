@@ -68,6 +68,30 @@ CLI_VALUE_OPTIONS = {
 }
 
 
+class PokerEngineError(ValueError):
+    error_code = "INTERNAL_ERROR"
+
+
+class InvalidActionError(PokerEngineError):
+    error_code = "INVALID_ACTION"
+
+
+class InvalidStateError(PokerEngineError):
+    error_code = "INVALID_STATE"
+
+
+class CommandError(PokerEngineError):
+    error_code = "COMMAND_ERROR"
+
+
+class PersistenceError(PokerEngineError):
+    error_code = "PERSISTENCE_ERROR"
+
+
+class InternalEngineError(PokerEngineError):
+    error_code = "INTERNAL_ERROR"
+
+
 def has_unconsumed_cli_flag(argv, flag):
     index = 2
     while index < len(argv):
@@ -88,7 +112,7 @@ def legal_actions_for_state(state, player_name):
             if player["name"] == player_name
         )
     except StopIteration as error:
-        raise ValueError(f"Unknown player: {player_name}") from error
+        raise InvalidActionError(f"Unknown player: {player_name}") from error
 
     to_call = max(0, state["current_round_highest_bet"] - player["current_bet"])
     max_raise_to = player["current_bet"] + player["chips"]
@@ -258,7 +282,7 @@ class PokerEngine:
         self._require_integer(seed, "rng_seed")
         self._require_integer(counter, "rng_counter")
         if counter < 0:
-            raise ValueError("rng_counter cannot be negative")
+            raise InvalidStateError("rng_counter cannot be negative")
         stream_seed = hashlib.sha256(f"{seed}:{counter}".encode("ascii")).digest()
         state["rng_counter"] = counter + 1
         return random.Random(int.from_bytes(stream_seed, "big"))
@@ -268,9 +292,9 @@ class PokerEngine:
         seen = set()
         for name in player_names:
             if type(name) is not str or not name.strip():
-                raise ValueError("each player must have a non-empty player name")
+                raise InvalidStateError("each player must have a non-empty player name")
             if name in seen:
-                raise ValueError(f"duplicate player name: {name}")
+                raise InvalidStateError(f"duplicate player name: {name}")
             seen.add(name)
 
     @staticmethod
@@ -278,39 +302,39 @@ class PokerEngine:
         deck = state.get("deck", [])
         community_cards = state.get("community_cards", [])
         if type(deck) is not list:
-            raise ValueError("deck must be a list of card codes")
+            raise InvalidStateError("deck must be a list of card codes")
         if type(community_cards) is not list:
-            raise ValueError("community_cards must be a list of card codes")
+            raise InvalidStateError("community_cards must be a list of card codes")
         if len(community_cards) > 5:
-            raise ValueError("a hand may have at most 5 community cards")
+            raise InvalidStateError("a hand may have at most 5 community cards")
 
         dealt_cards = list(community_cards)
         for player in state.get("players", []):
             hole_cards = player.get("hole_cards", [])
             if type(hole_cards) is not list:
-                raise ValueError("hole_cards must be a list of card codes")
+                raise InvalidStateError("hole_cards must be a list of card codes")
             if len(hole_cards) > 2:
-                raise ValueError(
+                raise InvalidStateError(
                     f"{player.get('name', 'player')} may have at most 2 hole cards"
                 )
             dealt_cards.extend(hole_cards)
 
         all_cards = deck + dealt_cards
         if len(all_cards) > 52:
-            raise ValueError("state tracks more than 52 cards")
+            raise InvalidStateError("state tracks more than 52 cards")
         for card in all_cards:
             if type(card) is not str or card not in CANONICAL_CARDS:
-                raise ValueError(f"invalid card code: {card!r}")
+                raise InvalidStateError(f"invalid card code: {card!r}")
         if len(deck) != len(set(deck)):
-            raise ValueError("duplicate card in deck")
+            raise InvalidStateError("duplicate card in deck")
         if len(dealt_cards) != len(set(dealt_cards)):
-            raise ValueError("duplicate card in dealt cards")
+            raise InvalidStateError("duplicate card in dealt cards")
         if set(deck).intersection(dealt_cards):
-            raise ValueError("deck and dealt cards overlap")
+            raise InvalidStateError("deck and dealt cards overlap")
 
     def migrate_state(self, state):
         if state.get("schema_version", 1) > SCHEMA_VERSION:
-            raise ValueError("state schema is newer than this engine")
+            raise InvalidStateError("state schema is newer than this engine")
 
         player_defaults = {
             "chips": 0,
@@ -376,8 +400,17 @@ class PokerEngine:
 
     def load_state(self):
         if self.state_file.exists():
-            with self.state_file.open("r") as f:
-                self.state = self.migrate_state(json.load(f))
+            try:
+                with self.state_file.open("r") as f:
+                    loaded_state = json.load(f)
+                migrated_state = self.migrate_state(loaded_state)
+            except OSError:
+                raise
+            except InvalidStateError:
+                raise
+            except (KeyError, TypeError, ValueError) as error:
+                raise InvalidStateError(str(error)) from error
+            self.state = migrated_state
         else:
             self.state = {}
 
@@ -411,6 +444,12 @@ class PokerEngine:
             self.validate_invariants(candidate, previous_state=original)
             self.save_state_atomic(candidate)
             return result
+        except (InvalidActionError, InvalidStateError, OSError):
+            self.state = original
+            raise
+        except ValueError as error:
+            self.state = original
+            raise InvalidStateError(str(error)) from error
         except Exception:
             self.state = original
             raise
@@ -424,21 +463,21 @@ class PokerEngine:
     @staticmethod
     def _require_integer(value, field):
         if type(value) is not int:
-            raise ValueError(f"{field} must be an integer")
+            raise InvalidStateError(f"{field} must be an integer")
 
     def append_event(self, event_type="action", *, state=None, **fields):
         state = self.state if state is None else state
         if event_type not in PUBLIC_EVENT_FIELDS:
-            raise ValueError(f"unsupported public event type: {event_type}")
+            raise InvalidStateError(f"unsupported public event type: {event_type}")
 
         unexpected = set(fields) - PUBLIC_EVENT_FIELDS[event_type]
         if unexpected:
-            raise ValueError(
+            raise InvalidStateError(
                 f"private or unsupported fields for {event_type}: {sorted(unexpected)}"
             )
         missing = REQUIRED_EVENT_FIELDS[event_type] - set(fields)
         if missing:
-            raise ValueError(
+            raise InvalidStateError(
                 f"{event_type} event missing required fields: {sorted(missing)}"
             )
         for field in EVENT_CHIP_FIELDS[event_type]:
@@ -465,7 +504,7 @@ class PokerEngine:
         ):
             self._require_integer(state.get(field, 0), field)
         if state.get("rng_counter", 0) < 0:
-            raise ValueError("rng_counter cannot be negative")
+            raise InvalidStateError("rng_counter cannot be negative")
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 self._require_integer(player.get(field, 0), field)
@@ -482,12 +521,12 @@ class PokerEngine:
         total_chips = sum(player.get("chips", 0) for player in players)
         total_bets = sum(player.get("current_bet", 0) for player in players)
         if total_chips + total_bets + state.get("pot", 0) != state.get("initial_total_chips", 0):
-            raise ValueError("chip conservation invariant failed")
+            raise InvalidStateError("chip conservation invariant failed")
 
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 if player.get(field, 0) < 0:
-                    raise ValueError(f"negative {field} for {player.get('name', 'player')}")
+                    raise InvalidStateError(f"negative {field} for {player.get('name', 'player')}")
 
         if (
             previous_state is not None
@@ -497,49 +536,49 @@ class PokerEngine:
             if state.get("current_round_highest_bet", 0) < previous_state.get(
                 "current_round_highest_bet", 0
             ):
-                raise ValueError("current round highest bet cannot decrease")
+                raise InvalidStateError("current round highest bet cannot decrease")
 
         if previous_state is not None:
             original_events = previous_state.get("event_log", [])
             if state.get("event_log", [])[:len(original_events)] != original_events:
-                raise ValueError("event log prefix is immutable")
+                raise InvalidStateError("event log prefix is immutable")
             if state.get("rng_counter", 0) < previous_state.get("rng_counter", 0):
-                raise ValueError("rng_counter cannot decrease")
+                raise InvalidStateError("rng_counter cannot decrease")
             if (
                 "showdown_snapshot" in previous_state
                 and state.get("hand_count") == previous_state.get("hand_count")
                 and state.get("showdown_snapshot")
                 != previous_state["showdown_snapshot"]
             ):
-                raise ValueError("showdown snapshot is immutable")
+                raise InvalidStateError("showdown snapshot is immutable")
 
         current_player = state.get("current_player", -1)
         if state.get("round") in ("finished", "showdown"):
             if current_player != -1:
-                raise ValueError("completed hand cannot have a current actor")
+                raise InvalidStateError("completed hand cannot have a current actor")
         elif not isinstance(current_player, int) or not 0 <= current_player < len(players):
-            raise ValueError("active hand has no valid current actor")
+            raise InvalidStateError("active hand has no valid current actor")
         elif players[current_player].get("folded") or players[current_player].get("all_in") or players[current_player].get("eliminated"):
-            raise ValueError("current actor is not eligible to act")
+            raise InvalidStateError("current actor is not eligible to act")
 
         previous_event_id = 0
         for event in state.get("event_log", []):
             event_type = event.get("type")
             if event_type not in PUBLIC_EVENT_FIELDS:
-                raise ValueError("unsupported public event type")
+                raise InvalidStateError("unsupported public event type")
             self._require_integer(event.get("event_id"), "event_id")
             self._require_integer(event.get("hand_count"), "event hand_count")
             missing = REQUIRED_EVENT_FIELDS[event_type] - set(event)
             if missing:
-                raise ValueError(
+                raise InvalidStateError(
                     f"{event_type} event missing required fields: {sorted(missing)}"
                 )
             for field in EVENT_CHIP_FIELDS[event_type]:
                 self._require_integer(event[field], f"event {field}")
             if event.get("event_id", 0) <= previous_event_id:
-                raise ValueError("event ids must be monotonic")
+                raise InvalidStateError("event ids must be monotonic")
             if set(event) - {"event_id", "type", "hand_count"} - PUBLIC_EVENT_FIELDS[event_type]:
-                raise ValueError("event contains private fields")
+                raise InvalidStateError("event contains private fields")
             previous_event_id = event["event_id"]
 
     def archive_hand_summary(self, state=None):
@@ -611,38 +650,75 @@ class PokerEngine:
         for player in state.get("players", []):
             if player["name"] == player_name:
                 return player
-        raise ValueError(f"Unknown player: {player_name}")
+        raise InvalidStateError(f"Unknown player: {player_name}")
 
     def legal_actions(self, player_name):
         return legal_actions_for_state(self.state, player_name)
 
     @staticmethod
-    def error_result(error, *, legal_actions=None, code="INVALID_ACTION"):
+    def _classify_error(error):
+        if isinstance(error, PokerEngineError):
+            return error
+        if isinstance(error, OSError):
+            return PersistenceError(str(error))
+        return InternalEngineError(str(error))
+
+    @classmethod
+    def error_result(cls, error, *, legal_actions=None):
+        classified_error = cls._classify_error(error)
+        retryable = (
+            isinstance(classified_error, InvalidActionError)
+            and legal_actions is not None
+        )
         return {
             "ok": False,
-            "error": {"code": code, "message": str(error)},
-            "legal_actions": legal_actions,
-            "retryable": True,
+            "error": {
+                "code": classified_error.error_code,
+                "message": str(classified_error),
+            },
+            "legal_actions": legal_actions if retryable else None,
+            "retryable": retryable,
         }
 
-    def invalid_action_result(self, player_name, error):
-        legal_actions = None
-        if (
-            player_name is not None
-            and player_name == self.get_current_player_name()
-        ):
-            legal_actions = self.legal_actions(player_name)
-        return self.error_result(error, legal_actions=legal_actions)
+    def invalid_action_result(self, error):
+        classified_error = self._classify_error(error)
+        if not isinstance(classified_error, InvalidActionError):
+            return self.error_result(classified_error)
+
+        try:
+            current_player = self.get_current_player_name()
+        except Exception as state_error:
+            return self.error_result(state_error)
+        if current_player is None:
+            return self.error_result(
+                InvalidStateError("active hand has no valid current actor")
+            )
+        try:
+            legal_actions = self.legal_actions(current_player)
+        except Exception as state_error:
+            return self.error_result(state_error)
+        return self.error_result(classified_error, legal_actions=legal_actions)
 
     def try_action(self, player_name, action_type, amount=0):
         try:
+            self.validate_invariants()
+        except Exception as error:
+            return self.error_result(error)
+
+        try:
             self.process_action(player_name, action_type, amount)
-        except ValueError as error:
-            return self.invalid_action_result(player_name, error)
+        except InvalidActionError as error:
+            return self.invalid_action_result(error)
+        except Exception as error:
+            return self.error_result(error)
 
         from state_views import player_view
 
-        return {"ok": True, "state": player_view(self.state, player_name)}
+        try:
+            state = player_view(self.state, player_name)
+        except Exception as error:
+            return self.error_result(error)
+        return {"ok": True, "state": state}
 
     def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
         player_names = list(player_names)
@@ -656,7 +732,7 @@ class PokerEngine:
         if dealer_button is not None:
             self._require_integer(dealer_button, "dealer_button")
             if not 0 <= dealer_button < len(player_names):
-                raise ValueError("dealer_button must name a player seat")
+                raise InvalidStateError("dealer_button must name a player seat")
         players = []
         for name in player_names:
             players.append({
@@ -720,10 +796,10 @@ class PokerEngine:
         ]
         if matching:
             if len(matching) != 1:
-                raise ValueError(f"duplicate {event_type} lifecycle event")
+                raise InvalidStateError(f"duplicate {event_type} lifecycle event")
             return matching[0]
         if event_type == "tournament_finished" and existing:
-            raise ValueError(f"conflicting {event_type} lifecycle event")
+            raise InvalidStateError(f"conflicting {event_type} lifecycle event")
         return self.append_event(event_type, **fields)
 
     def _record_completed_hand_lifecycle(self):
@@ -959,20 +1035,21 @@ class PokerEngine:
         curr_idx = self.state["current_player"]
         
         if curr_idx == -1:
-            raise ValueError("No active hand is playing. Run next_hand or init.")
+            raise InvalidStateError("No active hand is playing. Run next_hand or init.")
 
         curr_player = players[curr_idx]
         if curr_player["name"] != player_name:
-            raise ValueError(f"It is {curr_player['name']}'s turn, not {player_name}'s.")
+            raise InvalidActionError(f"It is {curr_player['name']}'s turn, not {player_name}'s.")
 
-        self._require_integer(amount, "amount")
+        if type(amount) is not int:
+            raise InvalidActionError("amount must be an integer")
         legal = self.legal_actions(player_name)
         if action_type == "call" and "check" in legal["actions"]:
             action_type = "check"
         if action_type not in legal["actions"]:
             if action_type == "check" and legal["to_call"]:
-                raise ValueError(f"Cannot check. Must call {legal['to_call']} or fold.")
-            raise ValueError(f"Action {action_type} is not legal for {player_name}.")
+                raise InvalidActionError(f"Cannot check. Must call {legal['to_call']} or fold.")
+            raise InvalidActionError(f"Action {action_type} is not legal for {player_name}.")
 
         highest_bet = self.state["current_round_highest_bet"]
         action_desc = ""
@@ -1011,7 +1088,7 @@ class PokerEngine:
                 
         elif action_type == "raise":
             if amount < legal["min_raise_to"] or amount > legal["max_raise_to"]:
-                raise ValueError(
+                raise InvalidActionError(
                     f"Raise amount must be between {legal['min_raise_to']} "
                     f"and {legal['max_raise_to']}."
                 )
@@ -1067,7 +1144,7 @@ class PokerEngine:
                     curr_player["last_action"] = f"All-in raises to {target_total}"
                     action_desc = f"{player_name} raises All-in to {target_total}."
         else:
-            raise ValueError(f"Unknown action type: {action_type}")
+            raise InvalidActionError(f"Unknown action type: {action_type}")
 
         curr_player["last_action_bet"] = self.state["current_round_highest_bet"]
         self._sync_raise_closed_for()
@@ -1184,7 +1261,7 @@ class PokerEngine:
         elif current_street == "turn":
             next_street, card_count = "river", 1
         else:
-            raise ValueError(f"Cannot deal a street after {current_street}.")
+            raise InvalidStateError(f"Cannot deal a street after {current_street}.")
 
         deck.pop()
         newly_public_cards = [deck.pop() for _ in range(card_count)]
@@ -1265,10 +1342,10 @@ class PokerEngine:
         for pot in side_pots:
             eligible = pot["eligible"]
             if not eligible:
-                raise ValueError("contested pot has no eligible player")
+                raise InvalidStateError("contested pot has no eligible player")
             if player_scores is None:
                 if len(eligible) != 1:
-                    raise ValueError("fold settlement must have one eligible player")
+                    raise InvalidStateError("fold settlement must have one eligible player")
                 winners = eligible
             else:
                 best_score = max(player_scores[name] for name in eligible)
@@ -1302,11 +1379,11 @@ class PokerEngine:
         for name, amount in invested.items():
             self._require_integer(amount, f"contribution for {name}")
             if amount < 0:
-                raise ValueError(f"negative contribution for {name}")
+                raise InvalidStateError(f"negative contribution for {name}")
 
         total_invested = sum(invested.values())
         if self.pot_total() != total_invested:
-            raise ValueError("pot total does not match player contributions")
+            raise InvalidStateError("pot total does not match player contributions")
 
         uncalled_returns, contested = self._remove_uncalled_excess(invested)
         side_pots = self.build_side_pots(contested, eligible_names)
@@ -1441,7 +1518,7 @@ def main():
         if cmd != "init":
             engine.load_state()
         if cmd is None:
-            raise ValueError(
+            raise CommandError(
                 "Usage: poker_engine.py [init | action | next_hand | show] ..."
             )
 
@@ -1454,7 +1531,10 @@ def main():
             player_names = [p.strip() for p in players_str.split(",")]
             rng_seed = None
             if "--seed" in sys.argv:
-                rng_seed = int(sys.argv[sys.argv.index("--seed") + 1])
+                try:
+                    rng_seed = int(sys.argv[sys.argv.index("--seed") + 1])
+                except (IndexError, ValueError) as error:
+                    raise CommandError("--seed must be an integer") from error
             engine.init_game(player_names, rng_seed=rng_seed)
             engine.print_state_json(debug=debug)
             
@@ -1468,10 +1548,13 @@ def main():
             if "--type" in sys.argv:
                 action_type = sys.argv[sys.argv.index("--type") + 1]
             if "--amount" in sys.argv:
-                amount = int(sys.argv[sys.argv.index("--amount") + 1])
+                try:
+                    amount = int(sys.argv[sys.argv.index("--amount") + 1])
+                except (IndexError, ValueError) as error:
+                    raise CommandError("--amount must be an integer") from error
                 
             if not player or not action_type:
-                raise ValueError("--player and --type are required for action.")
+                raise CommandError("--player and --type are required for action.")
 
             result = engine.try_action(player, action_type, amount)
             if not result["ok"]:
@@ -1490,14 +1573,10 @@ def main():
             engine.print_state_json(debug=debug)
             
         else:
-            raise ValueError(f"Unknown command: {cmd}")
+            raise CommandError(f"Unknown command: {cmd}")
             
     except Exception as e:
-        result = (
-            engine.invalid_action_result(player, e)
-            if cmd == "action"
-            else engine.error_result(e, code="COMMAND_ERROR")
-        )
+        result = engine.error_result(e)
         print(json.dumps(result, ensure_ascii=False))
         return 1
     return 0

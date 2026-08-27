@@ -402,7 +402,59 @@ class TestCliHardening(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         payload = json.loads(result.stdout)
         self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["error"]["code"], "INVALID_STATE")
+        self.assertFalse(payload["retryable"])
+        self.assertIsNone(payload["legal_actions"])
+
+    def test_unknown_command_is_nonretryable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=state_path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=45)
+
+            result = self.run_cli(state_path, "not-a-command")
+
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
         self.assertEqual(payload["error"]["code"], "COMMAND_ERROR")
+        self.assertFalse(payload["retryable"])
+        self.assertIsNone(payload["legal_actions"])
+
+    def test_corrupt_action_state_is_nonretryable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            engine = PokerEngine(state_file=state_path)
+            engine.init_game(["You", "Alice", "Bob"], rng_seed=46)
+            actor = engine.get_current_player_name()
+            engine.state["deck"][0] = "not-a-card"
+            engine.save_state()
+
+            result = self.run_cli(
+                state_path,
+                "action",
+                "--player", actor,
+                "--type", "call",
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["code"], "INVALID_STATE")
+        self.assertFalse(payload["retryable"])
+        self.assertIsNone(payload["legal_actions"])
+
+    def test_newer_schema_is_a_nonretryable_state_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(
+                json.dumps({"schema_version": 999}), encoding="utf-8"
+            )
+
+            result = self.run_cli(state_path, "show")
+
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["code"], "INVALID_STATE")
+        self.assertFalse(payload["retryable"])
         self.assertIsNone(payload["legal_actions"])
 
     def test_invalid_action_cli_returns_structured_private_safe_error(self):
