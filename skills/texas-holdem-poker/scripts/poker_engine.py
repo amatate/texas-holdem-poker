@@ -455,7 +455,7 @@ class PokerEngine:
             self.validate_invariants(candidate, previous_state=original)
             self.save_state_atomic(candidate)
             return result
-        except (InvalidActionError, InvalidStateError, OSError):
+        except (PokerEngineError, OSError):
             self.state = original
             raise
         except ValueError as error:

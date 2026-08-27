@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from poker_engine import PokerEngine
+from poker_engine import PersistenceError, PokerEngine
 
 
 def configure_showdown_state(
@@ -937,6 +937,21 @@ class TestEngineHardening(unittest.TestCase):
         self.assertFalse(result["retryable"])
         self.assertIsNone(result["legal_actions"])
         self.assertEqual(legal_action_calls, 1)
+
+    def test_typed_persistence_error_stays_a_persistence_error(self):
+        engine = PokerEngine()
+        engine.init_game(["You", "Alice", "Bob"], rng_seed=50)
+        actor = engine.get_current_player_name()
+
+        def reject_save(_state=None):
+            raise PersistenceError("typed persistence failure")
+
+        engine.save_state_atomic = reject_save
+        result = engine.try_action(actor, "call")
+
+        self.assertEqual(result["error"]["code"], "PERSISTENCE_ERROR")
+        self.assertFalse(result["retryable"])
+        self.assertIsNone(result["legal_actions"])
 
     def test_internal_error_is_nonretryable_without_legal_action_lookup(self):
         engine = PokerEngine()
