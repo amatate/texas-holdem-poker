@@ -184,6 +184,23 @@ class NPCDecision:
 
 
 _ACTION_ORDER = ("fold", "check", "call", "raise", "all_in")
+_POSTFLOP_SIZE_BUCKETS = (0.35, 0.70, 1.10)
+_PREFLOP_SIZE_MULTIPLES = (2.5, 3.5, 5.0)
+
+
+@dataclass(frozen=True)
+class _RaiseSizing:
+    bucket: float
+    unclamped_target: int
+    final_target: int
+
+    def to_trace(self, conversion):
+        return {
+            "bucket": self.bucket,
+            "unclamped_target": self.unclamped_target,
+            "final_target": self.final_target,
+            "conversion": conversion,
+        }
 
 
 def _ordered_legal_actions(observation):
@@ -291,6 +308,41 @@ def sample_weighted(weights, rng):
     return next(reversed(weights)), draw
 
 
+def _sample_raise_sizing(observation, profile, rng):
+    legal = observation.legal
+    if legal.min_raise_to is None:
+        raise ValueError("raise sizing requires a legal raise target")
+    if legal.min_raise_to > legal.max_raise_to:
+        raise ValueError("raise bounds are invalid")
+
+    if observation.street == "preflop":
+        buckets = _PREFLOP_SIZE_MULTIPLES
+        bucket, _ = sample_weighted(
+            dict(zip(buckets, profile.size_preference)), rng
+        )
+        increment = round(observation.big_blind * bucket)
+    else:
+        buckets = _POSTFLOP_SIZE_BUCKETS
+        bucket, _ = sample_weighted(
+            dict(zip(buckets, profile.size_preference)), rng
+        )
+        increment = round(legal.pot_total * bucket)
+
+    current_bet = max(0, legal.max_raise_to - observation.stack)
+    call_target = current_bet + legal.to_call
+    unclamped_target = call_target + increment
+    final_target = max(
+        legal.min_raise_to,
+        min(unclamped_target, legal.max_raise_to),
+    )
+    return _RaiseSizing(bucket, unclamped_target, final_target)
+
+
+def sample_raise_to(observation, profile, rng):
+    """Sample one legal raise-to total without exposing strategy internals."""
+    return _sample_raise_sizing(observation, profile, rng).final_target
+
+
 def choose_action(observation, profile, memory, rng):
     raw = action_weights(observation, profile, memory)
     noisy = {
@@ -301,13 +353,25 @@ def choose_action(observation, profile, memory, rng):
     }
     probabilities = normalize_weights(noisy)
     action, draw = sample_weighted(probabilities, rng)
-    amount = observation.legal.min_raise_to if action == "raise" else None
+    amount = None
+    trace = {
+        "context": build_context(observation).to_dict(),
+        "weights": probabilities,
+        "draw": draw,
+    }
+    if action == "raise":
+        sizing = _sample_raise_sizing(observation, profile, rng)
+        if (
+            sizing.final_target == observation.legal.max_raise_to
+            and "all_in" in observation.legal.actions
+        ):
+            action = "all_in"
+            trace["sizing"] = sizing.to_trace("clamped_to_all_in")
+        else:
+            amount = sizing.final_target
+            trace["sizing"] = sizing.to_trace("raise")
     return NPCDecision(
         action,
         amount,
-        {
-            "context": build_context(observation).to_dict(),
-            "weights": probabilities,
-            "draw": draw,
-        },
+        trace,
     )

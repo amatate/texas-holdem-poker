@@ -17,6 +17,7 @@ from npc_strategy import (
     build_context,
     choose_action,
     normalize_weights,
+    sample_raise_to,
     sample_weighted,
 )
 from poker_engine import InvalidStateError, PokerEngine
@@ -307,10 +308,12 @@ class TestMixedStrategy(unittest.TestCase):
 
         self.assertEqual(left, right)
         self.assertIn(left.action, observation.legal.actions)
-        self.assertEqual(
-            left.amount,
-            observation.legal.min_raise_to if left.action == "raise" else None,
-        )
+        if left.action == "raise":
+            self.assertIsInstance(left.amount, int)
+            self.assertGreaterEqual(left.amount, observation.legal.min_raise_to)
+            self.assertLess(left.amount, observation.legal.max_raise_to)
+        else:
+            self.assertIsNone(left.amount)
 
     def test_same_strength_has_action_probability_overlap(self):
         observation = make_observation(hand_strength=0.45, draw_strength=0.15)
@@ -375,6 +378,82 @@ class TestMixedStrategy(unittest.TestCase):
         )
 
         self.assertEqual((action, draw), ("fold", 0.25))
+
+
+class TestBetSizing(unittest.TestCase):
+    def setUp(self):
+        self.profile = make_profile()
+
+    def test_raise_target_is_an_integer_inside_engine_bounds(self):
+        observation = make_observation(
+            street="flop",
+            pot_total=200,
+            min_raise_to=120,
+            max_raise_to=700,
+            actions=("fold", "call", "raise", "all_in"),
+        )
+
+        target = sample_raise_to(observation, self.profile, random.Random(88))
+
+        self.assertIsInstance(target, int)
+        self.assertGreaterEqual(target, 120)
+        self.assertLessEqual(target, 700)
+
+    def test_preflop_uses_blind_multiples_while_postflop_uses_pot_fractions(self):
+        class ZeroRandom:
+            def random(self):
+                return 0.0
+
+        small_sizes = replace(self.profile, size_preference=(1.0, 0.0, 0.0))
+        preflop = make_observation(
+            street="preflop", big_blind=10, pot_total=999,
+            min_raise_to=20, max_raise_to=500,
+        )
+        postflop = make_observation(
+            street="flop", big_blind=10, pot_total=100,
+            min_raise_to=20, max_raise_to=500,
+        )
+
+        self.assertEqual(sample_raise_to(preflop, small_sizes, ZeroRandom()), 25)
+        self.assertEqual(sample_raise_to(postflop, small_sizes, ZeroRandom()), 35)
+
+    def test_large_size_profile_chooses_larger_average_postflop_target(self):
+        small = replace(self.profile, size_preference=(0.80, 0.15, 0.05))
+        large = replace(self.profile, size_preference=(0.05, 0.15, 0.80))
+        observation = make_observation(
+            street="flop", pot_total=200, min_raise_to=100, max_raise_to=900,
+        )
+
+        small_mean = sum(
+            sample_raise_to(observation, small, random.Random(seed))
+            for seed in range(500)
+        ) / 500
+        large_mean = sum(
+            sample_raise_to(observation, large, random.Random(seed))
+            for seed in range(500)
+        ) / 500
+
+        self.assertGreater(large_mean, small_mean + 80)
+
+    def test_clamped_raise_becomes_dedicated_all_in_with_private_sizing_trace(self):
+        observation = make_observation(
+            actions=("raise", "all_in"),
+            street="flop", pot_total=1_000, stack=50, effective_stack=50,
+            min_raise_to=40, max_raise_to=50,
+        )
+
+        decision = choose_action(
+            observation,
+            replace(self.profile, size_preference=(0.0, 0.0, 1.0)),
+            {},
+            random.Random(1),
+        )
+
+        self.assertEqual((decision.action, decision.amount), ("all_in", None))
+        self.assertEqual(decision.private_trace["sizing"]["bucket"], 1.10)
+        self.assertGreater(decision.private_trace["sizing"]["unclamped_target"], 50)
+        self.assertEqual(decision.private_trace["sizing"]["final_target"], 50)
+        self.assertEqual(decision.private_trace["sizing"]["conversion"], "clamped_to_all_in")
 
 
 class TestEngineNPCStrategy(unittest.TestCase):
@@ -550,7 +629,8 @@ class TestEngineNPCStrategy(unittest.TestCase):
         for payload in (public_payload, player_payload, events_payload):
             for forbidden in (
                 "profile", "memory", "weights", "draw", "decision_trace",
-                "strategy_rng_counter",
+                "strategy_rng_counter", "sizing", "unclamped_target",
+                "final_target", "clamped_to_all_in",
             ):
                 self.assertNotIn(forbidden, payload)
 
