@@ -188,6 +188,7 @@ class NPCDecision:
 _ACTION_ORDER = ("fold", "check", "call", "raise", "all_in")
 _POSTFLOP_SIZE_BUCKETS = (0.35, 0.70, 1.10)
 _PREFLOP_SIZE_MULTIPLES = (2.5, 3.5, 5.0)
+_PREFLOP_RERAISE_POT_MULTIPLES = (0.60, 0.90, 1.20)
 
 
 @dataclass(frozen=True)
@@ -324,7 +325,7 @@ def sample_weighted(weights, rng):
     cumulative = 0.0
     for action, probability in weights.items():
         cumulative += probability
-        if draw <= cumulative:
+        if probability > 0.0 and draw <= cumulative:
             return action, draw
     return next(reversed(weights)), draw
 
@@ -341,17 +342,28 @@ def _sample_raise_sizing(observation, profile, rng):
         bucket, draw = sample_weighted(
             dict(zip(buckets, profile.size_preference)), rng
         )
-        increment = round(observation.big_blind * bucket)
+        current_bet = max(0, legal.max_raise_to - observation.stack)
+        call_target = current_bet + legal.to_call
+        if observation.prior_raise_count:
+            pressure_pot = legal.pot_total + legal.to_call
+            reraise_multiple = dict(zip(
+                _PREFLOP_SIZE_MULTIPLES,
+                _PREFLOP_RERAISE_POT_MULTIPLES,
+            ))[bucket]
+            unclamped_target = call_target + round(
+                pressure_pot * reraise_multiple
+            )
+        else:
+            unclamped_target = round(observation.big_blind * bucket)
     else:
         buckets = _POSTFLOP_SIZE_BUCKETS
         bucket, draw = sample_weighted(
             dict(zip(buckets, profile.size_preference)), rng
         )
         increment = round(legal.pot_total * bucket)
-
-    current_bet = max(0, legal.max_raise_to - observation.stack)
-    call_target = current_bet + legal.to_call
-    unclamped_target = call_target + increment
+        current_bet = max(0, legal.max_raise_to - observation.stack)
+        call_target = current_bet + legal.to_call
+        unclamped_target = call_target + increment
     final_target = max(
         legal.min_raise_to,
         min(unclamped_target, legal.max_raise_to),

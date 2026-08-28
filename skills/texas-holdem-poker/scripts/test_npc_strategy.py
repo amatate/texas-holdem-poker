@@ -556,7 +556,7 @@ class TestEngineNPCStrategy(unittest.TestCase):
         self.assertEqual((replayed_action, replayed_draw), ("raise", action_trace["draw"]))
         self.assertEqual(action_trace["sampled_action"], "raise")
         self.assertEqual((replayed_bucket, replayed_size_draw), (5.0, sizing["draw"]))
-        self.assertEqual((sizing["unclamped_target"], sizing["final_target"]), (60, 50))
+        self.assertEqual((sizing["unclamped_target"], sizing["final_target"]), (50, 50))
         self.assertEqual(sizing["conversion"], "clamped_to_all_in")
         self.assertEqual((decision.action, decision.amount), ("all_in", None))
         self.assertEqual(action_trace["final_decision_action"], "all_in")
