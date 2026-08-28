@@ -224,13 +224,15 @@ def _relevant_opponent(observation):
         event for event in observation.public_events
         if event.get("type") == "action"
         and event.get("street") == observation.street
-        and event.get("player") != observation.actor
     ]
     for event in reversed(current_actions):
         if event.get("action") in _PUBLIC_AGGRESSIVE_ACTIONS:
+            if event.get("player") != observation.actor:
+                return event.get("player")
+            break
+    for event in reversed(current_actions):
+        if event.get("player") != observation.actor:
             return event.get("player")
-    if current_actions:
-        return current_actions[-1].get("player")
     live_opponents = [
         player.get("name") for player in observation.public_players
         if player.get("name") != observation.actor

@@ -280,6 +280,19 @@ class TestFinalFixOpponentAdaptation(unittest.TestCase):
             against_you["call"],
         )
 
+        self_is_latest_aggressor = replace(
+            you_pressure,
+            public_events=(
+                action_event(1, "You", 90, 120),
+                action_event(2, "Bob", 30, 150, action="call"),
+                action_event(3, "Alice", 120, 270),
+            ),
+        )
+        self.assertAlmostEqual(
+            action_weights(self_is_latest_aggressor, profile, memory)["call"],
+            against_bob["call"],
+        )
+
 
 class TestFinalFixStateValidation(unittest.TestCase):
     def test_invariants_validate_every_npc_profile(self):
