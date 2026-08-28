@@ -391,6 +391,39 @@ class TestSessionPreferencesAndContinuation(unittest.TestCase):
         self.assertEqual(engine.state, before_state)
         self.assertEqual(engine.state_file.read_bytes(), before_file)
 
+    def test_auto_next_skips_npc_fold_win_and_reaches_viewer_without_confirmation(self):
+        """Catches an NPC-only fold win stopping auto-play on a finished new hand."""
+        engine = self.make_engine(seed=3, suffix="auto-next-fold-chain")
+        engine.state["game_id"] = "session-final-fix"
+        engine.save_state()
+        session = PokerSession(engine, viewer="You")
+
+        result = session.act("fold", cursor=0)
+
+        self.assertTrue(result.ok)
+        self.assertTrue(result.hand_finished)
+        self.assertTrue(result.next_hand_started)
+        self.assertEqual(result.public_state["hand_count"], 3)
+        self.assertEqual(result.public_state["round"], "preflop")
+        self.assertEqual(result.public_state["current_player_name"], "You")
+        self.assertIsNotNone(result.legal_actions)
+        finished = [
+            event for event in result.actions_since_cursor
+            if event["type"] == "hand_finished"
+        ]
+        self.assertEqual([event["hand_count"] for event in finished], [1, 2])
+        self.assertEqual(
+            [sum(event["end_stacks"].values()) for event in finished],
+            [2000, 2000],
+        )
+        self.assertEqual(
+            [event["player"] for event in result.actions_since_cursor
+             if event["type"] == "action" and event["hand_count"] == 2],
+            ["Alice"],
+        )
+        ids = [event["event_id"] for event in result.actions_since_cursor]
+        self.assertEqual(ids, list(range(1, result.cursor + 1)))
+
     def test_auto_next_disabled_keeps_real_completed_hand_visible(self):
         """Catches auto_next_hand=false dealing despite a persisted user preference."""
         engine = self.make_engine(suffix="no-auto")

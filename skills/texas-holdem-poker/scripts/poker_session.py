@@ -216,6 +216,7 @@ class PokerSession:
     """Run one complete human-to-human-turn step above the rules engine."""
 
     MAX_NPC_ACTIONS_PER_HAND = 500
+    MAX_AUTO_HANDS_PER_STEP = 100
 
     def __init__(self, engine: Any, viewer: str = "You") -> None:
         self.engine = engine
@@ -496,50 +497,82 @@ class PokerSession:
         allow_eliminated_deal: bool = False,
         hand_finished_in_packet: bool = True,
     ) -> SessionResult:
-        """Finalize one hand, optionally deal once, and preserve both snapshots."""
-        failure = self._finalize_completed_hand(cursor)
-        if failure is not None:
-            return failure
+        """Auto-deal finished hands until the viewer can act or play must stop."""
+        auto_hands_started = 0
+        next_hand_started = False
+        spectator_mode: bool | None = None
 
-        finished_state = self._public_state()
-        if (
-            finished_state.get("tournament_finished", False)
-            or not self.engine.session_preference("auto_next_hand")
-            or (
-                not self._viewer_has_chips(finished_state)
-                and not allow_eliminated_deal
-            )
-        ):
-            return self.build_result(cursor, hand_finished=True)
-
-        completed_hand_count = finished_state.get("hand_count", 0)
-        try:
-            self.engine.start_next_hand()
-        except Exception as error:
-            return self._failure_result(
-                cursor=cursor,
-                code=getattr(error, "error_code", "INTERNAL_ERROR"),
-                message="next poker hand could not be started",
-                retryable=False,
-                include_new_events=True,
-            )
-        next_hand_started = self.engine.state.get("hand_count") == completed_hand_count + 1
-        if not next_hand_started:
-            return self.build_result(cursor, hand_finished=True)
-
-        failure = self._advance_current_hand(cursor)
-        if failure is not None:
-            return failure
-        new_hand_finished = self._is_hand_finished(self.engine.state)
-        if new_hand_finished:
+        while True:
             failure = self._finalize_completed_hand(cursor)
             if failure is not None:
                 return failure
-        return self.build_result(
-            cursor,
-            hand_finished=hand_finished_in_packet or new_hand_finished,
-            next_hand_started=True,
-        )
+
+            finished_state = self._public_state()
+            viewer_has_chips = self._viewer_has_chips(finished_state)
+            if spectator_mode is None:
+                spectator_mode = allow_eliminated_deal and not viewer_has_chips
+            if (
+                finished_state.get("tournament_finished", False)
+                or not self.engine.session_preference("auto_next_hand")
+                or (not viewer_has_chips and not spectator_mode)
+            ):
+                return self.build_result(
+                    cursor,
+                    hand_finished=True,
+                    next_hand_started=next_hand_started,
+                )
+            if auto_hands_started >= self.MAX_AUTO_HANDS_PER_STEP:
+                return self._failure_result(
+                    cursor=cursor,
+                    code="SESSION_HAND_LIMIT",
+                    message=(
+                        "session reached the automatic hand limit before "
+                        "the viewer could act"
+                    ),
+                    retryable=False,
+                    include_new_events=True,
+                )
+
+            completed_hand_count = finished_state.get("hand_count", 0)
+            try:
+                self.engine.start_next_hand()
+            except Exception as error:
+                return self._failure_result(
+                    cursor=cursor,
+                    code=getattr(error, "error_code", "INTERNAL_ERROR"),
+                    message="next poker hand could not be started",
+                    retryable=False,
+                    include_new_events=True,
+                )
+            if self.engine.state.get("hand_count") != completed_hand_count + 1:
+                return self.build_result(
+                    cursor,
+                    hand_finished=True,
+                    next_hand_started=next_hand_started,
+                )
+            auto_hands_started += 1
+            next_hand_started = True
+
+            failure = self._advance_current_hand(cursor)
+            if failure is not None:
+                return failure
+            if not self._is_hand_finished(self.engine.state):
+                return self.build_result(
+                    cursor,
+                    hand_finished=hand_finished_in_packet,
+                    next_hand_started=True,
+                )
+
+            hand_finished_in_packet = True
+            if spectator_mode:
+                failure = self._finalize_completed_hand(cursor)
+                if failure is not None:
+                    return failure
+                return self.build_result(
+                    cursor,
+                    hand_finished=True,
+                    next_hand_started=True,
+                )
 
     def resume(self, cursor: int = 0) -> SessionResult:
         """Explicitly resume an interrupted NPC turn or one bounded spectator hand."""
