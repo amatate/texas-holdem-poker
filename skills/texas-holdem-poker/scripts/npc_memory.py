@@ -186,13 +186,16 @@ def _validated_public_events(events):
     # using the engine's single authoritative public-event contract.
     from poker_engine import (
         CANONICAL_CARDS,
+        EVENT_SCHEMA_VERSION,
         EVENT_CHIP_FIELDS,
+        LEGACY_OPTIONAL_EVENT_FIELDS,
         PUBLIC_EVENT_FIELDS,
         REQUIRED_EVENT_FIELDS,
     )
 
     validated = []
-    base_fields = {"event_id", "type", "hand_count"}
+    base_fields = {"event_id", "event_schema_version", "type", "hand_count"}
+    legacy_base_fields = {"event_id", "type", "hand_count"}
     for raw_event in events:
         if not isinstance(raw_event, Mapping):
             raise MemoryValidationError("each public event must be a JSON object")
@@ -206,7 +209,18 @@ def _validated_public_events(events):
             raise MemoryValidationError(
                 f"memory input contains private or unsupported fields: {sorted(unexpected)}"
             )
-        required = base_fields | REQUIRED_EVENT_FIELDS[event_type]
+        event_version = event.get("event_schema_version")
+        if event_version is None:
+            required = legacy_base_fields | (
+                REQUIRED_EVENT_FIELDS[event_type]
+                - LEGACY_OPTIONAL_EVENT_FIELDS.get(event_type, set())
+            )
+        else:
+            if type(event_version) is not int or event_version != EVENT_SCHEMA_VERSION:
+                raise MemoryValidationError(
+                    "public event schema version is unsupported"
+                )
+            required = base_fields | REQUIRED_EVENT_FIELDS[event_type]
         missing = required - set(event)
         if missing:
             raise MemoryValidationError(
@@ -267,6 +281,44 @@ def _validated_public_events(events):
                 raise MemoryValidationError("public showdown has an invalid hand rank")
             if type(event["score_repr"]) is not str or not event["score_repr"]:
                 raise MemoryValidationError("public showdown score_repr must be a string")
+            snapshot_fields = LEGACY_OPTIONAL_EVENT_FIELDS["showdown_player"]
+            present_snapshot_fields = snapshot_fields.intersection(event)
+            if present_snapshot_fields:
+                missing_snapshot_fields = snapshot_fields - set(event)
+                if missing_snapshot_fields:
+                    raise MemoryValidationError(
+                        "public showdown snapshot is incomplete"
+                    )
+                hole_cards = event["hole_cards"]
+                if (
+                    type(hole_cards) is not list
+                    or len(hole_cards) != 2
+                    or len(set(hole_cards)) != 2
+                    or any(
+                        type(card) is not str or card not in CANONICAL_CARDS
+                        for card in hole_cards
+                    )
+                ):
+                    raise MemoryValidationError(
+                        "public showdown hole_cards must be two distinct card codes"
+                    )
+                for field in ("gross_payout", "invested", "uncalled_return"):
+                    if type(event[field]) is not int or event[field] < 0:
+                        raise MemoryValidationError(
+                            f"public showdown {field} must be a non-negative integer"
+                        )
+                if type(event["net_result"]) is not int:
+                    raise MemoryValidationError(
+                        "public showdown net_result must be an integer"
+                    )
+                if event["gross_payout"] - event["invested"] != event["net_result"]:
+                    raise MemoryValidationError(
+                        "public showdown net result is inconsistent"
+                    )
+                if event["uncalled_return"] > event["gross_payout"]:
+                    raise MemoryValidationError(
+                        "public showdown uncalled return exceeds payout"
+                    )
         elif event_type == "hand_finished":
             winners = event["winners"]
             if type(winners) is not list or any(
@@ -275,6 +327,18 @@ def _validated_public_events(events):
                 raise MemoryValidationError(
                     "public hand_finished winners must be a list of player names"
                 )
+            if "end_stacks" in event:
+                end_stacks = event["end_stacks"]
+                if type(end_stacks) is not dict or any(
+                    type(name) is not str
+                    or not name
+                    or type(chips) is not int
+                    or chips < 0
+                    for name, chips in end_stacks.items()
+                ):
+                    raise MemoryValidationError(
+                        "public hand_finished end_stacks must map names to chips"
+                    )
         elif event_type == "tournament_finished":
             winner = event["winner"]
             if not (winner is None or (type(winner) is str and winner)):

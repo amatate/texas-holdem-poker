@@ -540,3 +540,209 @@ class TestSessionPreferencesAndContinuation(unittest.TestCase):
         payload = json.dumps(result.to_dict(), sort_keys=True)
         for forbidden in ('"deck"', '"profile"', '"memory"', '"decision_traces"'):
             self.assertNotIn(forbidden, payload)
+
+    def test_auto_next_showdown_events_are_complete_immutable_player_snapshots(self):
+        """Catches next-hand dealing erasing cards or settlement needed to render showdown."""
+        engine = self.make_engine(
+            ("You", "Alice", "Bob"),
+            start_chips=100,
+            seed=2,
+            suffix="showdown-snapshot",
+        )
+        engine.state["game_id"] = "session-review-showdown"
+        engine.save_state()
+        first_hole_cards = {
+            player["name"]: list(player["hole_cards"])
+            for player in engine.state["players"]
+        }
+        session = PokerSession(engine, viewer="You")
+        cursor = 0
+
+        for _ in range(10):
+            shown = session.show(cursor=cursor)
+            self.assertEqual(shown.public_state["current_player_name"], "You")
+            action = (
+                "check"
+                if "check" in shown.legal_actions["actions"]
+                else "call"
+            )
+            result = session.act(action, cursor=cursor)
+            cursor = result.cursor
+            if result.hand_finished:
+                break
+        else:
+            self.fail("controlled legal hand did not reach showdown")
+
+        self.assertTrue(result.next_hand_started)
+        self.assertEqual(result.public_state["hand_count"], 2)
+        snapshots = {
+            event["player"]: event
+            for event in result.to_dict()["actions_since_cursor"]
+            if event["type"] == "showdown_player"
+        }
+        self.assertEqual(set(snapshots), {"You", "Bob"})
+        self.assertEqual(
+            snapshots["You"],
+            {
+                "event_id": 15,
+                "event_schema_version": 2,
+                "type": "showdown_player",
+                "hand_count": 1,
+                "player": "You",
+                "hole_cards": ["Ah", "Ad"],
+                "hand_rank_name": "One Pair",
+                "score_repr": "(1, [14, 11, 8, 7])",
+                "gross_payout": 205,
+                "invested": 100,
+                "uncalled_return": 0,
+                "net_result": 105,
+            },
+        )
+        self.assertEqual(
+            snapshots["Bob"],
+            {
+                "event_id": 14,
+                "event_schema_version": 2,
+                "type": "showdown_player",
+                "hand_count": 1,
+                "player": "Bob",
+                "hole_cards": ["10s", "5s"],
+                "hand_rank_name": "High Card",
+                "score_repr": "(0, [11, 10, 8, 7, 6])",
+                "gross_payout": 0,
+                "invested": 100,
+                "uncalled_return": 0,
+                "net_result": -100,
+            },
+        )
+        for snapshot in snapshots.values():
+            self.assertEqual(
+                snapshot["gross_payout"] - snapshot["invested"],
+                snapshot["net_result"],
+            )
+        payload = json.dumps(result.to_dict(), sort_keys=True)
+        self.assertNotIn(
+            json.dumps(first_hole_cards["Alice"]),
+            payload,
+        )
+        self.assertNotEqual(
+            list(result.public_state["players"][0]["hole_cards"]),
+            first_hole_cards["You"],
+        )
+
+    def test_fold_finish_never_emits_or_leaks_hole_card_snapshots(self):
+        """Catches complete showdown snapshots being mistakenly emitted on fold wins."""
+        engine = self.make_engine(suffix="fold-no-cards")
+        opponent_cards = list(engine.player_by_name("Alice")["hole_cards"])
+
+        result = PokerSession(engine, viewer="You").act("fold", cursor=0)
+
+        self.assertFalse(any(
+            event["type"] == "showdown_player"
+            for event in result.actions_since_cursor
+            if event["hand_count"] == 1
+        ))
+        self.assertNotIn(
+            json.dumps(opponent_cards),
+            json.dumps(result.to_dict(), sort_keys=True),
+        )
+
+    def test_new_event_writes_are_strict_while_unversioned_legacy_events_load(self):
+        """Catches additive legacy tolerance weakening the schema for current writes."""
+        engine = self.make_engine(suffix="event-version")
+
+        with self.assertRaisesRegex(InvalidStateError, "missing required fields"):
+            engine.append_event(
+                "showdown_player",
+                player="You",
+                hand_rank_name="One Pair",
+                score_repr="(1, [14, 13, 9])",
+            )
+        with self.assertRaisesRegex(InvalidStateError, "missing required fields"):
+            engine.append_event(
+                "hand_finished",
+                winners=["You"],
+                pot_total=0,
+            )
+
+        legacy = copy.deepcopy(engine.state)
+        legacy["event_log"] = [
+            {
+                "event_id": 1,
+                "type": "showdown_player",
+                "hand_count": 1,
+                "player": "You",
+                "hand_rank_name": "One Pair",
+                "score_repr": "(1, [14, 13, 9])",
+            },
+            {
+                "event_id": 2,
+                "type": "hand_finished",
+                "hand_count": 1,
+                "winners": ["You"],
+                "pot_total": 0,
+            },
+        ]
+        migrated = engine.migrate_state(legacy)
+        engine.validate_invariants(migrated)
+        self.assertNotIn("event_schema_version", migrated["event_log"][0])
+
+    def test_atomic_transition_cannot_append_an_unversioned_legacy_shape(self):
+        """Catches current engine transitions disguising incomplete new events as legacy."""
+        engine = self.make_engine(suffix="event-version-transition")
+        before_state = copy.deepcopy(engine.state)
+        before_file = engine.state_file.read_bytes()
+
+        def append_unversioned_event(state):
+            state["event_log"].append({
+                "event_id": 1,
+                "type": "hand_finished",
+                "hand_count": 1,
+                "winners": ["You"],
+                "pot_total": 0,
+            })
+
+        with self.assertRaisesRegex(InvalidStateError, "schema version"):
+            engine.apply_and_save(append_unversioned_event)
+
+        self.assertEqual(engine.state, before_state)
+        self.assertEqual(engine.state_file.read_bytes(), before_file)
+
+    def test_versioned_end_stacks_validate_every_historical_hand_total(self):
+        """Catches malformed or nonconserving old hand snapshots passing validation."""
+        engine = self.make_engine(seed=2, suffix="end-stack-history")
+        session = PokerSession(engine, viewer="You")
+
+        first = session.act("fold", cursor=0)
+        second = session.act("fold", cursor=first.cursor)
+
+        finished = [
+            event for event in engine.state["event_log"]
+            if event["type"] == "hand_finished"
+        ]
+        self.assertEqual(len(finished), 2)
+        self.assertTrue(all(
+            event["event_schema_version"] == 2 for event in finished
+        ))
+        self.assertEqual(
+            [sum(event["end_stacks"].values()) for event in finished],
+            [2000, 2000],
+        )
+        engine.validate_invariants()
+
+        invalid_snapshots = (
+            {"You": 995},
+            {"You": True, "Alice": 1999},
+            {"You": -1, "Alice": 2001},
+            {"You": 996, "Alice": 1005},
+        )
+        for end_stacks in invalid_snapshots:
+            with self.subTest(end_stacks=end_stacks):
+                candidate = copy.deepcopy(engine.state)
+                target = next(
+                    event for event in candidate["event_log"]
+                    if event["type"] == "hand_finished"
+                )
+                target["end_stacks"] = end_stacks
+                with self.assertRaises(InvalidStateError):
+                    engine.validate_invariants(candidate)

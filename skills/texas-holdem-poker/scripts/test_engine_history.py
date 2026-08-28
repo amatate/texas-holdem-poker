@@ -512,11 +512,11 @@ class TestPersistenceAndHistoryContinued(unittest.TestCase):
             self.assertEqual(engine.state, before_state)
             self.assertEqual(path.read_bytes(), before_file)
 
-    def test_generic_showdown_event_rejects_hole_cards(self):
+    def test_partial_showdown_snapshot_is_rejected(self):
         engine = PokerEngine()
         engine.init_game(["You", "Alice", "Bob"], rng_seed=9)
 
-        with self.assertRaisesRegex(ValueError, "private or unsupported"):
+        with self.assertRaisesRegex(ValueError, "missing required fields"):
             engine.append_event(
                 "showdown_player", player="Alice", hole_cards=["As", "Ks"]
             )
@@ -694,7 +694,19 @@ class TestPotAccounting(unittest.TestCase):
                 "hand_finished",
             ],
         )
-        self.assertFalse(any("hole_cards" in event for event in engine.state["event_log"]))
+        showdown_events = [
+            event for event in engine.state["event_log"]
+            if event["type"] == "showdown_player"
+        ]
+        self.assertEqual(
+            {event["player"] for event in showdown_events},
+            {"You", "Alice", "Bob"},
+        )
+        self.assertTrue(all(len(event["hole_cards"]) == 2 for event in showdown_events))
+        self.assertTrue(all(
+            event["gross_payout"] - event["invested"] == event["net_result"]
+            for event in showdown_events
+        ))
         self.assertEqual(engine.state["event_log"][-1]["pot_total"], 0)
 
     def test_all_others_folded_records_payout_without_revealing_cards(self):

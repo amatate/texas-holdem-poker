@@ -45,7 +45,9 @@ PUBLIC_SETTLEMENT_FIELDS = (
     "net_results",
 )
 
-PUBLIC_EVENT_BASE_FIELDS = ("event_id", "type", "hand_count")
+PUBLIC_EVENT_BASE_FIELDS = (
+    "event_id", "event_schema_version", "type", "hand_count",
+)
 
 PUBLIC_SHOWDOWN_FIELDS = (
     "name",

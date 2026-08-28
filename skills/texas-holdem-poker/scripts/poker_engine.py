@@ -16,6 +16,7 @@ from npc_profiles import NPCProfile, generate_profiles
 
 
 SCHEMA_VERSION = 2
+EVENT_SCHEMA_VERSION = 2
 DEFAULT_SESSION_PREFERENCES = {
     "auto_next_hand": True,
     "continue_after_fold": True,
@@ -29,7 +30,10 @@ PUBLIC_EVENT_FIELDS = {
     },
     "street": {"street", "community_cards", "pot_total", "next_player"},
     "uncalled_return": {"player", "amount", "stack_after", "pot_total"},
-    "showdown_player": {"player", "hand_rank_name", "score_repr"},
+    "showdown_player": {
+        "player", "hole_cards", "hand_rank_name", "score_repr",
+        "gross_payout", "invested", "uncalled_return", "net_result",
+    },
     "pot_award": {"player", "amount", "stack_after", "pot_total"},
     "hand_finished": {"winners", "pot_total", "end_stacks"},
     "elimination": {"player"},
@@ -39,10 +43,16 @@ PUBLIC_EVENT_FIELDS = {
 REQUIRED_EVENT_FIELDS = {
     event_type: set(fields) for event_type, fields in PUBLIC_EVENT_FIELDS.items()
 }
-# Persisted V2 ledgers created before hand-end snapshots remain readable. New
-# hand_finished events always include end_stacks, while migration treats the
-# field as an additive public audit value.
-REQUIRED_EVENT_FIELDS["hand_finished"].discard("end_stacks")
+LEGACY_OPTIONAL_EVENT_FIELDS = {
+    "showdown_player": {
+        "hole_cards", "gross_payout", "invested", "uncalled_return",
+        "net_result",
+    },
+    "hand_finished": {"end_stacks"},
+}
+PUBLIC_EVENT_BASE_FIELDS = {
+    "event_id", "event_schema_version", "type", "hand_count",
+}
 
 EVENT_CHIP_FIELDS = {
     "action": {"amount_added", "street_total", "stack_after", "pot_total"},
@@ -593,11 +603,14 @@ class PokerEngine:
         for field in EVENT_CHIP_FIELDS[event_type]:
             self._require_integer(fields[field], f"event {field}")
         if "end_stacks" in fields:
-            self._validate_end_stacks(fields["end_stacks"])
+            self._validate_end_stacks(fields["end_stacks"], state=state)
+        if event_type == "showdown_player":
+            self._validate_showdown_event(fields)
 
         event_ids = [event.get("event_id", 0) for event in state.get("event_log", [])]
         event = {
             "event_id": max(event_ids, default=0) + 1,
+            "event_schema_version": EVENT_SCHEMA_VERSION,
             "type": event_type,
             "hand_count": state.get("hand_count", 0),
         }
@@ -679,6 +692,13 @@ class PokerEngine:
             original_events = previous_state.get("event_log", [])
             if state.get("event_log", [])[:len(original_events)] != original_events:
                 raise InvalidStateError("event log prefix is immutable")
+            if any(
+                event.get("event_schema_version") is None
+                for event in state.get("event_log", [])[len(original_events):]
+            ):
+                raise InvalidStateError(
+                    "new public events require an event schema version"
+                )
             if state.get("rng_counter", 0) < previous_state.get("rng_counter", 0):
                 raise InvalidStateError("rng_counter cannot decrease")
             if state.get("strategy_rng_counter", 0) < previous_state.get(
@@ -709,7 +729,18 @@ class PokerEngine:
                 raise InvalidStateError("unsupported public event type")
             self._require_integer(event.get("event_id"), "event_id")
             self._require_integer(event.get("hand_count"), "event hand_count")
-            missing = REQUIRED_EVENT_FIELDS[event_type] - set(event)
+            event_version = event.get("event_schema_version")
+            if event_version is None:
+                required_fields = (
+                    REQUIRED_EVENT_FIELDS[event_type]
+                    - LEGACY_OPTIONAL_EVENT_FIELDS.get(event_type, set())
+                )
+            else:
+                self._require_integer(event_version, "event_schema_version")
+                if event_version != EVENT_SCHEMA_VERSION:
+                    raise InvalidStateError("unsupported public event schema version")
+                required_fields = REQUIRED_EVENT_FIELDS[event_type]
+            missing = required_fields - set(event)
             if missing:
                 raise InvalidStateError(
                     f"{event_type} event missing required fields: {sorted(missing)}"
@@ -717,23 +748,58 @@ class PokerEngine:
             for field in EVENT_CHIP_FIELDS[event_type]:
                 self._require_integer(event[field], f"event {field}")
             if "end_stacks" in event:
-                self._validate_end_stacks(event["end_stacks"])
+                self._validate_end_stacks(event["end_stacks"], state=state)
+            if event_type == "showdown_player":
+                self._validate_showdown_event(event)
             if event.get("event_id", 0) <= previous_event_id:
                 raise InvalidStateError("event ids must be monotonic")
-            if set(event) - {"event_id", "type", "hand_count"} - PUBLIC_EVENT_FIELDS[event_type]:
+            if set(event) - PUBLIC_EVENT_BASE_FIELDS - PUBLIC_EVENT_FIELDS[event_type]:
                 raise InvalidStateError("event contains private fields")
             previous_event_id = event["event_id"]
 
-    def _validate_end_stacks(self, end_stacks):
+    def _validate_showdown_event(self, event):
+        snapshot_fields = LEGACY_OPTIONAL_EVENT_FIELDS["showdown_player"]
+        present_snapshot_fields = snapshot_fields.intersection(event)
+        if not present_snapshot_fields:
+            return
+        missing = snapshot_fields - set(event)
+        if missing:
+            raise InvalidStateError(
+                f"showdown_player event missing snapshot fields: {sorted(missing)}"
+            )
+        hole_cards = event["hole_cards"]
+        if (
+            type(hole_cards) is not list
+            or len(hole_cards) != 2
+            or len(set(hole_cards)) != 2
+            or any(card not in CANONICAL_CARDS for card in hole_cards)
+        ):
+            raise InvalidStateError(
+                "showdown_player hole_cards must contain two distinct card codes"
+            )
+        for field in ("gross_payout", "invested", "uncalled_return"):
+            self._require_integer(event[field], f"showdown_player {field}")
+            if event[field] < 0:
+                raise InvalidStateError(f"negative showdown_player {field}")
+        self._require_integer(event["net_result"], "showdown_player net_result")
+        if event["gross_payout"] - event["invested"] != event["net_result"]:
+            raise InvalidStateError("showdown_player net result is inconsistent")
+        if event["uncalled_return"] > event["gross_payout"]:
+            raise InvalidStateError("showdown_player uncalled return exceeds payout")
+
+    def _validate_end_stacks(self, end_stacks, *, state=None):
+        state = self.state if state is None else state
         if type(end_stacks) is not dict:
             raise InvalidStateError("event end_stacks must be a JSON object")
-        player_names = {player["name"] for player in self.state.get("players", [])}
+        player_names = {player["name"] for player in state.get("players", [])}
         if set(end_stacks) != player_names:
             raise InvalidStateError("event end_stacks must include every player")
         for player_name, chips in end_stacks.items():
             self._require_integer(chips, f"end stack for {player_name}")
             if chips < 0:
                 raise InvalidStateError(f"negative end stack for {player_name}")
+        if sum(end_stacks.values()) != state.get("initial_total_chips"):
+            raise InvalidStateError("event end_stacks violate chip conservation")
 
     def archive_hand_summary(self, state=None):
         state = self.state if state is None else state
@@ -749,7 +815,7 @@ class PokerEngine:
                 continue
             event_type = event.get("type")
             allowed_fields = (
-                {"event_id", "type", "hand_count"}
+                PUBLIC_EVENT_BASE_FIELDS
                 | PUBLIC_EVENT_FIELDS.get(event_type, set())
             )
             hand_events.append({
@@ -1846,11 +1912,17 @@ class PokerEngine:
         if finish_reason == "showdown":
             for name in self._names_left_of_button(eligible_names):
                 score = player_scores[name]
+                player = self.player_by_name(name)
                 self._emit_or_defer(
                     "showdown_player", deferred_events,
                     player=name,
+                    hole_cards=list(player["hole_cards"]),
                     hand_rank_name=get_hand_rank_name(score[0]),
                     score_repr=str(score),
+                    gross_payout=result["gross_payouts"][name],
+                    invested=result["invested"][name],
+                    uncalled_return=result["uncalled_returns"].get(name, 0),
+                    net_result=result["net_results"][name],
                 )
 
         for pot in side_pots:
