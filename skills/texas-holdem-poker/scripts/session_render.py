@@ -60,6 +60,7 @@ def _event_prefix(event: Mapping[str, Any]) -> str:
 
 def _validate_event_slice(events: Sequence[Any], cursor: Any) -> None:
     ids = []
+    hand_counts = []
     for event in events:
         if not isinstance(event, Mapping):
             raise SessionRenderError("public event slice contains a non-object event")
@@ -67,6 +68,13 @@ def _validate_event_slice(events: Sequence[Any], cursor: Any) -> None:
         if type(event_id) is not int or event_id <= 0:
             raise SessionRenderError("public event ids must be positive integers")
         ids.append(event_id)
+        hand_count = event.get("hand_count")
+        if hand_count is not None:
+            if type(hand_count) is not int or hand_count <= 0:
+                raise SessionRenderError(
+                    "public event hand counts must be positive integers"
+                )
+            hand_counts.append(hand_count)
     if any(right != left + 1 for left, right in zip(ids, ids[1:])):
         raise SessionRenderError(
             "public event ids must be strictly increasing without duplicates or gaps"
@@ -75,6 +83,8 @@ def _validate_event_slice(events: Sequence[Any], cursor: Any) -> None:
         raise SessionRenderError("packet cursor does not match its final public event")
     if type(cursor) is not int or cursor < 0:
         raise SessionRenderError("packet cursor must be a nonnegative integer")
+    if hand_counts != sorted(hand_counts):
+        raise SessionRenderError("public event hand counts must not decrease")
 
 
 def _render_action(event: Mapping[str, Any]) -> str:
@@ -218,12 +228,20 @@ def _render_legal_actions(legal_actions: Any) -> str | None:
     if not isinstance(actions, Sequence) or isinstance(actions, (str, bytes)):
         raise SessionRenderError("legal_actions.actions must be a sequence")
     parts = ["Legal actions: " + ", ".join(str(action) for action in actions)]
-    if "to_call" in legal_actions:
+    if type(legal_actions.get("to_call")) is int:
         parts.append(f"to call {legal_actions['to_call']}")
-    if "min_raise_to" in legal_actions:
-        parts.append(f"min raise-to {legal_actions['min_raise_to']}")
-    if "max_raise_to" in legal_actions:
-        parts.append(f"max raise-to {legal_actions['max_raise_to']}")
+    action_names = set(actions)
+    min_raise_to = legal_actions.get("min_raise_to")
+    max_raise_to = legal_actions.get("max_raise_to")
+    if (
+        "raise" in action_names
+        and type(min_raise_to) is int
+        and type(max_raise_to) is int
+    ):
+        parts.append(f"min raise-to {min_raise_to}")
+        parts.append(f"max raise-to {max_raise_to}")
+    elif "all_in" in action_names and type(max_raise_to) is int:
+        parts.append(f"all-in target {max_raise_to}")
     return "; ".join(parts)
 
 
@@ -286,7 +304,20 @@ def render_session_result(result: Any) -> str:
 
     lines = []
     show_end_stacks = _show_end_stacks(packet)
+    next_hand_started = packet.get("next_hand_started") is True
+    state = packet.get("public_state")
+    current_hand_count = (
+        state.get("hand_count") if isinstance(state, Mapping) else None
+    )
+    new_hand_marker_rendered = False
     for event in events:
+        if (
+            next_hand_started
+            and not new_hand_marker_rendered
+            and event.get("hand_count") == current_hand_count
+        ):
+            lines.append(f"New hand started: Hand {current_hand_count}")
+            new_hand_marker_rendered = True
         lines.extend(_render_event(event, show_end_stacks=show_end_stacks))
 
     error = packet.get("error")
@@ -302,9 +333,8 @@ def render_session_result(result: Any) -> str:
             lines.append(legal_line)
         return "\n".join(lines)
 
-    if packet.get("next_hand_started") is True:
-        state = packet.get("public_state")
-        hand_count = state.get("hand_count", "?") if isinstance(state, Mapping) else "?"
+    if next_hand_started and not new_hand_marker_rendered:
+        hand_count = current_hand_count if current_hand_count is not None else "?"
         lines.append(f"New hand started: Hand {hand_count}")
     lines.extend(_render_current_state(packet))
     return "\n".join(lines)

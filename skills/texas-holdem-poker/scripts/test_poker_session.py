@@ -858,6 +858,30 @@ class TestSessionRendering(unittest.TestCase):
         self.assertLess(rendered.index("You calls"), rendered.index("Showdown: Bob"))
         self.assertLess(rendered.index("Showdown: You"), rendered.index("Pot award"))
         self.assertLess(rendered.index("Stacks:"), rendered.index("New hand started"))
+        new_hand_count = result.public_state["hand_count"]
+        current_hand_events = [
+            event for event in result.actions_since_cursor
+            if event["hand_count"] == new_hand_count
+        ]
+        self.assertTrue(current_hand_events)
+        first_current_event = current_hand_events[0]
+        self.assertLess(
+            rendered.index(f"New hand started: Hand {new_hand_count}"),
+            rendered.index(
+                f"#{first_current_event['event_id']} [Hand {new_hand_count}]"
+            ),
+        )
+        old_hand_events = [
+            event for event in result.actions_since_cursor
+            if event["hand_count"] < new_hand_count
+        ]
+        self.assertLess(
+            rendered.index(
+                f"#{old_hand_events[-1]['event_id']} "
+                f"[Hand {old_hand_events[-1]['hand_count']}]"
+            ),
+            rendered.index(f"New hand started: Hand {new_hand_count}"),
+        )
         self.assertLess(rendered.index("New hand started"), rendered.index("Current hand:"))
 
     def test_real_fold_auto_next_renders_every_event_and_only_showdown_cards(self):
@@ -1002,6 +1026,72 @@ class TestSessionRendering(unittest.TestCase):
         self.assertNotIn("private trace", rendered)
         self.assertNotIn("secret", rendered)
 
+    def test_real_unraisable_legal_actions_never_render_none_as_a_raise_target(self):
+        """Catches can_raise=false being narrated as a nonsensical raise-to None."""
+        engine = self.make_engine(("You", "Alice", "Bob"), suffix="raise-closed")
+        engine.state.update(
+            current_player=0,
+            current_round_highest_bet=110,
+            last_raise_increment=60,
+        )
+        for player in engine.state["players"]:
+            player.update(
+                chips=900,
+                current_bet=100,
+                total_bet_in_hand=100,
+                folded=False,
+                all_in=False,
+                has_acted=True,
+                last_action_bet=100,
+            )
+        engine.state["initial_total_chips"] = engine.pot_total() + sum(
+            player["chips"] for player in engine.state["players"]
+        )
+        result = PokerSession(engine, viewer="You").show(cursor=0)
+        self.assertFalse(result.legal_actions["can_raise"])
+        self.assertNotIn("raise", result.legal_actions["actions"])
+        self.assertIsNone(result.legal_actions["min_raise_to"])
+
+        rendered = render_session_result(result)
+
+        self.assertIn("Legal actions: fold, call", rendered)
+        self.assertNotIn("raise-to", rendered)
+        self.assertNotIn("None", rendered)
+
+    def test_real_short_stack_all_in_shows_its_target_without_a_raise_range(self):
+        """Catches a legal short all-in lacking its real target or inventing a raise range."""
+        engine = self.make_engine(("You", "Alice", "Bob"), suffix="short-all-in")
+        engine.state.update(
+            current_player=0,
+            current_round_highest_bet=100,
+            last_raise_increment=60,
+        )
+        stacks = {"You": (30, 100), "Alice": (900, 100), "Bob": (900, 100)}
+        for player in engine.state["players"]:
+            chips, current_bet = stacks[player["name"]]
+            player.update(
+                chips=chips,
+                current_bet=current_bet,
+                total_bet_in_hand=current_bet,
+                folded=False,
+                all_in=False,
+                has_acted=False,
+                last_action_bet=None,
+            )
+        engine.state["initial_total_chips"] = engine.pot_total() + sum(
+            player["chips"] for player in engine.state["players"]
+        )
+        result = PokerSession(engine, viewer="You").show(cursor=0)
+        self.assertEqual(result.legal_actions["actions"], ("fold", "check", "all_in"))
+        self.assertFalse(result.legal_actions["can_raise"])
+        self.assertEqual(result.legal_actions["max_raise_to"], 130)
+
+        rendered = render_session_result(result.to_dict())
+
+        self.assertIn("all-in target 130", rendered)
+        self.assertNotIn("min raise-to", rendered)
+        self.assertNotIn("max raise-to", rendered)
+
     def test_unknown_event_or_schema_version_gets_safe_explicit_placeholder(self):
         """Catches future public records being silently dropped or blindly rendered."""
         packet = make_session_result(
@@ -1066,6 +1156,28 @@ class TestSessionRendering(unittest.TestCase):
         )
         with self.assertRaises(SessionRenderError):
             render_session_result(cursor_mismatch)
+
+        reversed_hand_boundary = make_session_result(
+            public_state={"schema_version": 2, "hand_count": 2},
+            actions_since_cursor=(
+                {
+                    "event_id": 1,
+                    "type": "elimination",
+                    "hand_count": 2,
+                    "player": "A",
+                },
+                {
+                    "event_id": 2,
+                    "type": "elimination",
+                    "hand_count": 1,
+                    "player": "B",
+                },
+            ),
+            cursor=2,
+            legal_actions=None,
+        )
+        with self.assertRaises(SessionRenderError):
+            render_session_result(reversed_hand_boundary)
 
     def test_rendering_is_deterministic_and_does_not_mutate_result_or_engine(self):
         """Catches rendering consulting mutable engine state, RNG, or caller-owned data."""
