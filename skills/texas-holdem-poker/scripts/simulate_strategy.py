@@ -20,8 +20,9 @@ from npc_strategy import LegalActions, NPCObservation, build_context, choose_act
 PROFILE_IDS = ("profile_1", "profile_2", "profile_3", "profile_4")
 PASSIVE_ACTIONS = frozenset({"check", "call"})
 AGGRESSIVE_ACTIONS = frozenset({"raise", "all_in"})
-SIZE_BUCKET_NAMES = {0.35: "small", 0.70: "medium", 1.10: "large",
-                     2.5: "small", 3.5: "medium", 5.0: "large"}
+FINAL_SIZE_CATEGORIES = ("small", "medium", "large", "all_in")
+PREFLOP_FINAL_SIZE_BOUNDARIES = (3.0, 4.25)
+POSTFLOP_FINAL_SIZE_BOUNDARIES = (0.525, 0.90)
 
 
 @dataclass(frozen=True)
@@ -143,6 +144,45 @@ def _is_legal(decision, observation):
     )
 
 
+def final_sizing_category(decision, observation):
+    """Classify the final player-visible aggressive action.
+
+    Ordinary raises use their final legal raise increment: big-blind multiples
+    preflop and pot fractions postflop.  Both direct and converted all-ins are
+    reported in their own category.  Sampled hidden sizing data is deliberately
+    irrelevant to this classification.
+    """
+    if decision.action == "all_in":
+        return "all_in"
+    if decision.action != "raise":
+        return None
+    if decision.amount is None:
+        raise ValueError("a final raise requires a target amount")
+
+    current_bet = max(0, observation.legal.max_raise_to - observation.stack)
+    call_target = current_bet + observation.legal.to_call
+    raise_increment = decision.amount - call_target
+    if raise_increment <= 0:
+        raise ValueError("a final raise must increase the call target")
+
+    if observation.street == "preflop":
+        if observation.big_blind <= 0:
+            raise ValueError("preflop final sizing requires a positive big blind")
+        ratio = raise_increment / observation.big_blind
+        boundaries = PREFLOP_FINAL_SIZE_BOUNDARIES
+    else:
+        if observation.legal.pot_total <= 0:
+            raise ValueError("postflop final sizing requires a positive pot")
+        ratio = raise_increment / observation.legal.pot_total
+        boundaries = POSTFLOP_FINAL_SIZE_BOUNDARIES
+
+    if ratio < boundaries[0]:
+        return "small"
+    if ratio < boundaries[1]:
+        return "medium"
+    return "large"
+
+
 def _frequencies(counts, denominator):
     return {
         key: (counts[key] / denominator if denominator else 0.0)
@@ -168,13 +208,17 @@ def run_scenarios(decisions=10_000, seed=20260827):
 
     scenario_counts = {}
     profile_actions = {profile_id: Counter() for profile_id in PROFILE_IDS}
-    profile_sizings = {
-        profile_id: Counter({name: 0 for name in ("small", "medium", "large")})
+    profile_final_sizings = {
+        profile_id: Counter({name: 0 for name in FINAL_SIZE_CATEGORIES})
         for profile_id in PROFILE_IDS
     }
     profile_totals = Counter()
     overlap_actions = {group: Counter() for group in ("strong", "marginal", "weak")}
     overlap_totals = Counter()
+    strength_final_sizings = {
+        group: Counter({name: 0 for name in FINAL_SIZE_CATEGORIES})
+        for group in ("strong", "marginal", "weak")
+    }
     unopened_actions = {profile_id: Counter() for profile_id in PROFILE_IDS}
     unopened_totals = Counter()
     strong_actions = Counter()
@@ -187,7 +231,9 @@ def run_scenarios(decisions=10_000, seed=20260827):
         profile = profiles[profile_id]
         rng = _seeded_rng(seed, scenario.name, profile_id)
         action_counts = Counter({action: 0 for action in observation.legal.actions})
-        sizing_counts = Counter({name: 0 for name in ("small", "medium", "large")})
+        final_sizing_counts = Counter(
+            {name: 0 for name in FINAL_SIZE_CATEGORIES}
+        )
         strategy_context = build_context(observation)
         hand_group = strategy_context.hand_group
 
@@ -199,11 +245,12 @@ def run_scenarios(decisions=10_000, seed=20260827):
             profile_actions[profile_id][decision.action] += 1
             profile_totals[profile_id] += 1
 
-            sizing = decision.private_trace.get("sizing")
-            if sizing is not None:
-                bucket_name = SIZE_BUCKET_NAMES[sizing["bucket"]]
-                sizing_counts[bucket_name] += 1
-                profile_sizings[profile_id][bucket_name] += 1
+            final_size = final_sizing_category(decision, observation)
+            if final_size is not None:
+                final_sizing_counts[final_size] += 1
+                profile_final_sizings[profile_id][final_size] += 1
+                if scenario.street != "preflop":
+                    strength_final_sizings[hand_group][final_size] += 1
 
             if scenario.street != "preflop":
                 overlap_actions[hand_group][decision.action] += 1
@@ -218,13 +265,16 @@ def run_scenarios(decisions=10_000, seed=20260827):
             if scenario.name == "live_draw":
                 draw_actions[decision.action] += 1
 
-        sizing_total = sum(sizing_counts.values())
+        final_sizing_total = sum(final_sizing_counts.values())
         profile_report = {
             "decision_count": count,
             "action_counts": dict(sorted(action_counts.items())),
             "action_frequencies": _frequencies(action_counts, count),
-            "sizing_counts": dict(sorted(sizing_counts.items())),
-            "sizing_frequencies": _frequencies(sizing_counts, sizing_total),
+            "final_sizing_decision_count": final_sizing_total,
+            "final_sizing_counts": dict(sorted(final_sizing_counts.items())),
+            "final_sizing_frequencies": _frequencies(
+                final_sizing_counts, final_sizing_total
+            ),
         }
         scenario_report = scenario_counts.setdefault(
             scenario.name,
@@ -249,7 +299,7 @@ def run_scenarios(decisions=10_000, seed=20260827):
         scenario_report["profiles"][profile_id] = profile_report
 
     frequency_vectors = {}
-    profile_sizing_frequencies = {}
+    profile_final_sizing = {}
     for profile_id in PROFILE_IDS:
         total = profile_totals[profile_id]
         counts = profile_actions[profile_id]
@@ -258,10 +308,14 @@ def run_scenarios(decisions=10_000, seed=20260827):
             sum(counts[action] for action in PASSIVE_ACTIONS) / total,
             counts["fold"] / total,
         ]
-        sizing_total = sum(profile_sizings[profile_id].values())
-        profile_sizing_frequencies[profile_id] = _frequencies(
-            profile_sizings[profile_id], sizing_total
-        )
+        final_sizing_total = sum(profile_final_sizings[profile_id].values())
+        profile_final_sizing[profile_id] = {
+            "decision_count": final_sizing_total,
+            "counts": dict(sorted(profile_final_sizings[profile_id].items())),
+            "frequencies": _frequencies(
+                profile_final_sizings[profile_id], final_sizing_total
+            ),
+        }
 
     strong_total = sum(strong_actions.values())
     draw_total = sum(draw_actions.values())
@@ -269,8 +323,24 @@ def run_scenarios(decisions=10_000, seed=20260827):
         "decision_count": decisions,
         "seed": seed,
         "illegal_action_count": illegal_action_count,
-        "allocation": {"minimum_per_stratum": base,
-                       "maximum_per_stratum": base + (1 if remainder else 0)},
+        "allocation": {
+            "stratum_count": len(strata),
+            "minimum_per_stratum": base,
+            "maximum_per_stratum": base + (1 if remainder else 0),
+        },
+        "final_sizing_rules": {
+            "all_in": {"category": "all_in"},
+            "preflop": {
+                "measure": "final_raise_increment_big_blinds",
+                "small_upper_exclusive": PREFLOP_FINAL_SIZE_BOUNDARIES[0],
+                "medium_upper_exclusive": PREFLOP_FINAL_SIZE_BOUNDARIES[1],
+            },
+            "postflop": {
+                "measure": "final_raise_increment_pot_fraction",
+                "small_upper_exclusive": POSTFLOP_FINAL_SIZE_BOUNDARIES[0],
+                "medium_upper_exclusive": POSTFLOP_FINAL_SIZE_BOUNDARIES[1],
+            },
+        },
         "scenarios": scenario_counts,
         "unopened_preflop": {
             "raise_rate_by_profile": {
@@ -283,6 +353,17 @@ def run_scenarios(decisions=10_000, seed=20260827):
             group: _frequencies(overlap_actions[group], overlap_totals[group])
             for group in ("strong", "marginal", "weak")
         },
+        "postflop_final_sizing_by_strength": {
+            group: {
+                "decision_count": sum(strength_final_sizings[group].values()),
+                "counts": dict(sorted(strength_final_sizings[group].items())),
+                "frequencies": _frequencies(
+                    strength_final_sizings[group],
+                    sum(strength_final_sizings[group].values()),
+                ),
+            }
+            for group in ("strong", "marginal", "weak")
+        },
         "strong_hand": {
             "passive_rate": sum(strong_actions[action] for action in PASSIVE_ACTIONS)
             / strong_total,
@@ -293,7 +374,7 @@ def run_scenarios(decisions=10_000, seed=20260827):
         },
         "frequency_vector_order": ["aggressive", "passive", "fold"],
         "frequency_vectors": frequency_vectors,
-        "profile_sizing_frequencies": profile_sizing_frequencies,
+        "profile_final_sizing": profile_final_sizing,
     }
 
 

@@ -1,6 +1,8 @@
 import unittest
 
-from simulate_strategy import run_scenarios
+import simulate_strategy
+from npc_strategy import NPCDecision
+from simulate_strategy import PROFILE_IDS, build_representative_scenarios, run_scenarios
 
 
 REQUIRED_SCENARIOS = {
@@ -26,11 +28,29 @@ class TestStrategyStatistics(unittest.TestCase):
     def test_report_accounts_for_exactly_ten_thousand_legal_decisions(self):
         self.assertEqual(self.report["decision_count"], 10_000)
         self.assertEqual(self.report["illegal_action_count"], 0)
+        self.assertEqual(self.report["allocation"]["stratum_count"], 44)
         scenario_total = sum(
             scenario["decision_count"]
             for scenario in self.report["scenarios"].values()
         )
         self.assertEqual(scenario_total, 10_000)
+
+        stratum_total = 0
+        stratum_count = 0
+        expected_per_stratum = {227, 228}
+        for scenario in self.report["scenarios"].values():
+            self.assertEqual(set(scenario["profiles"]), set(PROFILE_IDS))
+            profile_total = sum(
+                profile["decision_count"]
+                for profile in scenario["profiles"].values()
+            )
+            self.assertEqual(profile_total, scenario["decision_count"])
+            for profile in scenario["profiles"].values():
+                self.assertIn(profile["decision_count"], expected_per_stratum)
+                stratum_total += profile["decision_count"]
+                stratum_count += 1
+        self.assertEqual(stratum_count, 44)
+        self.assertEqual(stratum_total, 10_000)
 
     def test_scenario_matrix_covers_every_required_poker_context(self):
         self.assertEqual(set(self.report["scenarios"]), REQUIRED_SCENARIOS)
@@ -41,7 +61,7 @@ class TestStrategyStatistics(unittest.TestCase):
                     sum(profile["action_counts"].values()),
                     profile["decision_count"],
                 )
-                self.assertIn("sizing_frequencies", profile)
+                self.assertIn("final_sizing_frequencies", profile)
 
     def test_scenario_contexts_represent_the_named_poker_situations(self):
         scenarios = self.report["scenarios"]
@@ -98,6 +118,101 @@ class TestStrategyStatistics(unittest.TestCase):
             for right in vectors
         )
         self.assertGreaterEqual(max_gap, 0.08)
+
+    def test_final_sizing_uses_actual_target_instead_of_sampled_bucket(self):
+        scenario = next(
+            item for item in build_representative_scenarios()
+            if item.name == "facing_large_bet"
+        )
+        observation = scenario.observation("profile_1")
+        sampled_small = NPCDecision(
+            "raise", 300, {"sizing": {"bucket": 0.35}}
+        )
+        sampled_large = NPCDecision(
+            "raise", 300, {"sizing": {"bucket": 1.10}}
+        )
+        self.assertEqual(
+            simulate_strategy.final_sizing_category(sampled_small, observation),
+            "large",
+        )
+        self.assertEqual(
+            simulate_strategy.final_sizing_category(sampled_large, observation),
+            "large",
+        )
+
+    def test_direct_and_converted_all_in_share_the_final_category(self):
+        scenario = next(
+            item for item in build_representative_scenarios()
+            if item.name == "shallow_stack"
+        )
+        observation = scenario.observation("profile_1")
+        direct = NPCDecision("all_in", None, {"sampled_action": "all_in"})
+        converted = NPCDecision(
+            "all_in",
+            None,
+            {
+                "sampled_action": "raise",
+                "sizing": {"final_target": 80, "conversion": "clamped_to_all_in"},
+            },
+        )
+        self.assertEqual(
+            simulate_strategy.final_sizing_category(direct, observation), "all_in"
+        )
+        self.assertEqual(
+            simulate_strategy.final_sizing_category(converted, observation), "all_in"
+        )
+
+    def test_clamped_scenarios_report_player_visible_final_sizes(self):
+        large_bet = self.report["scenarios"]["facing_large_bet"]
+        for profile in large_bet["profiles"].values():
+            self.assertEqual(profile["final_sizing_counts"]["small"], 0)
+            self.assertEqual(profile["final_sizing_counts"]["medium"], 0)
+            self.assertEqual(
+                profile["final_sizing_counts"]["large"],
+                profile["action_counts"]["raise"],
+            )
+            self.assertEqual(
+                profile["final_sizing_counts"]["all_in"],
+                profile["action_counts"]["all_in"],
+            )
+
+        shallow = self.report["scenarios"]["shallow_stack"]
+        for profile in shallow["profiles"].values():
+            self.assertEqual(profile["final_sizing_counts"]["large"], 0)
+            self.assertEqual(
+                profile["final_sizing_counts"]["all_in"],
+                profile["action_counts"]["all_in"],
+            )
+            expected_denominator = (
+                profile["action_counts"]["raise"]
+                + profile["action_counts"]["all_in"]
+            )
+            self.assertEqual(
+                profile["final_sizing_decision_count"], expected_denominator
+            )
+            self.assertEqual(
+                sum(profile["final_sizing_counts"].values()), expected_denominator
+            )
+
+    def test_report_summarizes_final_sizing_by_strength_group(self):
+        summaries = self.report["postflop_final_sizing_by_strength"]
+        self.assertEqual(set(summaries), {"strong", "marginal", "weak"})
+        for summary in summaries.values():
+            self.assertGreater(summary["decision_count"], 0)
+            self.assertEqual(
+                sum(summary["counts"].values()), summary["decision_count"]
+            )
+            self.assertAlmostEqual(sum(summary["frequencies"].values()), 1.0)
+
+    def test_profile_sizing_summary_is_explicitly_final_and_auditable(self):
+        summaries = self.report["profile_final_sizing"]
+        self.assertEqual(set(summaries), set(PROFILE_IDS))
+        for summary in summaries.values():
+            self.assertGreater(summary["decision_count"], 0)
+            self.assertEqual(
+                sum(summary["counts"].values()), summary["decision_count"]
+            )
+            self.assertAlmostEqual(sum(summary["frequencies"].values()), 1.0)
 
     def test_report_is_reproducible_for_the_same_seed(self):
         self.assertEqual(
