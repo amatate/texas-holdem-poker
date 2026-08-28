@@ -12,6 +12,7 @@ from poker_session import (
     SessionResult,
     parse_human_action,
 )
+from session_render import SessionRenderError, render_session_result
 
 
 def make_session_result(**overrides):
@@ -746,3 +747,337 @@ class TestSessionPreferencesAndContinuation(unittest.TestCase):
                 target["end_stacks"] = end_stacks
                 with self.assertRaises(InvalidStateError):
                     engine.validate_invariants(candidate)
+
+
+class TestSessionRendering(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+
+    def make_engine(
+        self,
+        names=("You", "Alice"),
+        *,
+        seed=1,
+        dealer_button=0,
+        start_chips=1000,
+        suffix="render",
+    ):
+        engine = PokerEngine(
+            state_file=Path(self.temporary_directory.name) / f"{suffix}.json"
+        )
+        engine.init_game(
+            names,
+            start_chips=start_chips,
+            rng_seed=seed,
+            dealer_button=dealer_button,
+        )
+        engine.state["game_id"] = "session-render-fixture"
+        engine.save_state()
+        return engine
+
+    def play_controlled_showdown_with_auto_next(self):
+        engine = self.make_engine(
+            ("You", "Alice", "Bob"),
+            start_chips=100,
+            seed=2,
+            suffix="showdown",
+        )
+        engine.state["game_id"] = "session-review-showdown"
+        engine.save_state()
+        session = PokerSession(engine, viewer="You")
+        cursor = 0
+        packets = []
+        for _ in range(10):
+            shown = session.show(cursor=cursor)
+            action = "check" if "check" in shown.legal_actions["actions"] else "call"
+            result = session.act(action, cursor=cursor)
+            packets.append(result)
+            cursor = result.cursor
+            if result.hand_finished:
+                return engine, result, packets
+        self.fail("controlled legal hand did not reach showdown")
+
+    def configure_real_side_pot_showdown(self, engine):
+        contributions = {"You": 500, "Alice": 300, "Bob": 100}
+        hole_cards = {
+            "You": ["As", "Ks"],
+            "Alice": ["Qc", "Qh"],
+            "Bob": ["2c", "2d"],
+        }
+        community_cards = ["Qs", "Js", "10s", "3c", "4d"]
+        engine.init_game(list(contributions), rng_seed=20, dealer_button=0)
+        engine.state.update(
+            round="showdown",
+            community_cards=list(community_cards),
+            pot=sum(contributions.values()),
+            current_player=-1,
+        )
+        for player in engine.state["players"]:
+            invested = contributions[player["name"]]
+            player.update(
+                hole_cards=list(hole_cards[player["name"]]),
+                chips=1000 - invested,
+                current_bet=0,
+                total_bet_in_hand=invested,
+                folded=False,
+                all_in=False,
+            )
+        overridden_cards = set(community_cards)
+        for cards in hole_cards.values():
+            overridden_cards.update(cards)
+        engine.state["deck"] = [
+            card for card in engine.state["deck"] if card not in overridden_cards
+        ]
+        engine.state["initial_total_chips"] = 3000
+        engine.execute_showdown()
+
+    def test_real_showdown_auto_next_renders_all_events_before_new_hand_state(self):
+        """Catches old-hand settlement being omitted or printed after the new deal."""
+        _engine, result, _packets = self.play_controlled_showdown_with_auto_next()
+
+        rendered = render_session_result(result)
+
+        for expected in (
+            "You calls — added 50, street total 50",
+            "Bob [10s 5s] — High Card; gross 0, invested 100, uncalled 0, net -100",
+            "You [Ah Ad] — One Pair; gross 205, invested 100, uncalled 0, net +105",
+            "Pot award: You +15",
+            "Pot award: You +190",
+            "Stacks: You 205 | Alice 95 | Bob 0",
+            "Eliminated: Bob",
+            "Alice raises to 35 — added 30, street total 35",
+            "New hand started: Hand 2",
+            "Current hand: 2 — Preflop",
+            "Your cards:",
+            "Pot: 45",
+            "Current stacks: You 195 | Alice 60 | Bob 0",
+            "Legal actions: fold, call, raise, all_in",
+        ):
+            self.assertIn(expected, rendered)
+        self.assertLess(rendered.index("You calls"), rendered.index("Showdown: Bob"))
+        self.assertLess(rendered.index("Showdown: You"), rendered.index("Pot award"))
+        self.assertLess(rendered.index("Stacks:"), rendered.index("New hand started"))
+        self.assertLess(rendered.index("New hand started"), rendered.index("Current hand:"))
+
+    def test_real_fold_auto_next_renders_every_event_and_only_showdown_cards(self):
+        """Catches fold continuation hiding actions or revealing folded players."""
+        engine = self.make_engine(
+            ("You", "Alice", "Bob", "Casey"),
+            seed=1,
+            dealer_button=1,
+            suffix="fold",
+        )
+        first_hand_cards = {
+            player["name"]: list(player["hole_cards"])
+            for player in engine.state["players"]
+        }
+        result = PokerSession(engine, viewer="You").act("fold", cursor=0)
+
+        rendered = render_session_result(result.to_dict())
+
+        rendered_ids = [
+            int(line.split()[0][1:])
+            for line in rendered.splitlines()
+            if line.startswith("#") and line.split()[0][1:].isdigit()
+        ]
+        self.assertEqual(
+            rendered_ids,
+            [event["event_id"] for event in result.actions_since_cursor],
+        )
+        revealed = {
+            event["player"]
+            for event in result.actions_since_cursor
+            if event["type"] == "showdown_player" and event["hand_count"] == 1
+        }
+        self.assertEqual(revealed, {"Bob", "Casey"})
+        for player, cards in first_hand_cards.items():
+            with self.subTest(player=player):
+                if player in revealed:
+                    self.assertIn(" ".join(cards), rendered)
+                else:
+                    self.assertNotIn(" ".join(cards), rendered)
+        self.assertIn("Hand finished", rendered)
+        self.assertIn("New hand started: Hand 2", rendered)
+
+    def test_real_fold_win_never_renders_the_winners_unshown_cards(self):
+        """Catches an all-others-folded settlement being mistaken for showdown."""
+        engine = self.make_engine(suffix="fold-win")
+        winner_cards = list(engine.player_by_name("Alice")["hole_cards"])
+
+        result = PokerSession(engine, viewer="You").act("fold", cursor=0)
+        rendered = render_session_result(result)
+
+        first_hand_events = [
+            event for event in result.actions_since_cursor
+            if event["hand_count"] == 1
+        ]
+        self.assertFalse(any(
+            event["type"] == "showdown_player" for event in first_hand_events
+        ))
+        self.assertNotIn("Showdown:", rendered)
+        self.assertNotIn(" ".join(winner_cards), rendered)
+
+    def test_real_uncalled_return_and_side_pot_awards_are_each_auditable(self):
+        """Catches side-pot settlement being collapsed into one unexplained payout."""
+        engine = self.make_engine(("You", "Alice", "Bob"), suffix="side-pot")
+        self.configure_real_side_pot_showdown(engine)
+        result = PokerSession(engine, viewer="You").show(cursor=0)
+
+        rendered = render_session_result(result)
+
+        self.assertIn("Uncalled return: You +200", rendered)
+        award_events = [
+            event for event in result.actions_since_cursor
+            if event["type"] == "pot_award"
+        ]
+        self.assertEqual(rendered.count("Pot award:"), len(award_events))
+        for event in award_events:
+            self.assertIn(
+                f"Pot award: {event['player']} +{event['amount']}", rendered
+            )
+            self.assertIn(f"remaining pot {event['pot_total']}", rendered)
+
+    def test_stack_preference_suppresses_text_but_not_detached_packet(self):
+        """Catches a display preference deleting audit stacks or being ignored."""
+        engine = self.make_engine(suffix="hide-stacks")
+        session = PokerSession(engine, viewer="You")
+        session.configure({"auto_next_hand": False, "show_stacks_after_hand": False})
+        result = session.act("fold", cursor=0)
+        before = result.to_dict()
+
+        rendered = render_session_result(result)
+
+        self.assertNotIn("Stacks:", rendered)
+        self.assertEqual(result.to_dict(), before)
+        finished = next(
+            event for event in before["actions_since_cursor"]
+            if event["type"] == "hand_finished"
+        )
+        self.assertEqual(finished["end_stacks"], {"You": 995, "Alice": 1005})
+
+    def test_real_tournament_finish_renders_elimination_and_winner(self):
+        """Catches a terminal packet ending without saying who was eliminated or won."""
+        engine = self.make_engine(start_chips=10, seed=1, suffix="tournament")
+        result = PokerSession(engine, viewer="You").act("all in", cursor=0)
+
+        rendered = render_session_result(result)
+
+        self.assertIn("Eliminated: You", rendered)
+        self.assertIn("Tournament winner: Alice", rendered)
+        self.assertNotIn("New hand started", rendered)
+
+    def test_error_packet_renders_only_public_error_and_legal_recovery(self):
+        """Catches structured errors omitting recovery actions or leaking extra keys."""
+        packet = make_session_result(
+            ok=False,
+            public_state={
+                "schema_version": 2,
+                "players": [{"name": "You", "chips": 990, "profile": "secret"}],
+            },
+            actions_since_cursor=(),
+            legal_actions={
+                "actions": ["fold", "call", "raise", "all_in"],
+                "to_call": 10,
+                "min_raise_to": 20,
+                "max_raise_to": 990,
+            },
+            cursor=0,
+            error={
+                "code": "INVALID_ACTION",
+                "message": "minimum raise-to is 20",
+                "retryable": True,
+                "internal": "private trace",
+            },
+        ).to_dict()
+
+        rendered = render_session_result(packet)
+
+        self.assertIn(
+            "Error INVALID_ACTION: minimum raise-to is 20 (retryable: yes)",
+            rendered,
+        )
+        self.assertIn("Legal actions: fold, call, raise, all_in", rendered)
+        self.assertIn("to call 10", rendered)
+        self.assertNotIn("private trace", rendered)
+        self.assertNotIn("secret", rendered)
+
+    def test_unknown_event_or_schema_version_gets_safe_explicit_placeholder(self):
+        """Catches future public records being silently dropped or blindly rendered."""
+        packet = make_session_result(
+            public_state={"schema_version": 99},
+            actions_since_cursor=(
+                {
+                    "event_id": 7,
+                    "event_schema_version": 99,
+                    "type": "action",
+                    "profile": "do not reveal",
+                },
+                {
+                    "event_id": 8,
+                    "event_schema_version": 2,
+                    "type": "future_public_event",
+                    "deck": ["As"],
+                },
+            ),
+            cursor=8,
+            legal_actions=None,
+        ).to_dict()
+
+        rendered = render_session_result(packet)
+
+        self.assertIn("#7 [Unsupported public event: type=action, version=99]", rendered)
+        self.assertIn(
+            "#8 [Unsupported public event: type=future_public_event, version=2]",
+            rendered,
+        )
+        self.assertIn("[Unsupported public state schema version: 99]", rendered)
+        self.assertNotIn("do not reveal", rendered)
+        self.assertNotIn("As", rendered)
+
+    def test_invalid_event_order_gap_duplicate_or_cursor_mismatch_is_rejected(self):
+        """Catches a renderer presenting an incomplete or reordered audit slice as complete."""
+        bad_event_lists = (
+            ({"event_id": 2, "type": "elimination", "player": "A"},
+             {"event_id": 1, "type": "elimination", "player": "B"}),
+            ({"event_id": 1, "type": "elimination", "player": "A"},
+             {"event_id": 1, "type": "elimination", "player": "B"}),
+            ({"event_id": 1, "type": "elimination", "player": "A"},
+             {"event_id": 3, "type": "elimination", "player": "B"}),
+        )
+        for events in bad_event_lists:
+            with self.subTest(events=events):
+                packet = make_session_result(
+                    public_state={},
+                    actions_since_cursor=events,
+                    cursor=events[-1]["event_id"],
+                    legal_actions=None,
+                )
+                with self.assertRaises(SessionRenderError):
+                    render_session_result(packet)
+
+        cursor_mismatch = make_session_result(
+            public_state={},
+            actions_since_cursor=(
+                {"event_id": 4, "type": "elimination", "player": "A"},
+            ),
+            cursor=5,
+            legal_actions=None,
+        )
+        with self.assertRaises(SessionRenderError):
+            render_session_result(cursor_mismatch)
+
+    def test_rendering_is_deterministic_and_does_not_mutate_result_or_engine(self):
+        """Catches rendering consulting mutable engine state, RNG, or caller-owned data."""
+        engine, result, _packets = self.play_controlled_showdown_with_auto_next()
+        before_result = result.to_dict()
+        before_state = copy.deepcopy(engine.state)
+        before_file = engine.state_file.read_bytes()
+
+        first = render_session_result(result)
+        second = render_session_result(result.to_dict())
+
+        self.assertEqual(first, second)
+        self.assertEqual(result.to_dict(), before_result)
+        self.assertEqual(engine.state, before_state)
+        self.assertEqual(engine.state_file.read_bytes(), before_file)
