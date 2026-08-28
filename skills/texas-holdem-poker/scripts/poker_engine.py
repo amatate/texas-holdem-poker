@@ -31,7 +31,7 @@ PUBLIC_EVENT_FIELDS = {
     "uncalled_return": {"player", "amount", "stack_after", "pot_total"},
     "showdown_player": {"player", "hand_rank_name", "score_repr"},
     "pot_award": {"player", "amount", "stack_after", "pot_total"},
-    "hand_finished": {"winners", "pot_total"},
+    "hand_finished": {"winners", "pot_total", "end_stacks"},
     "elimination": {"player"},
     "tournament_finished": {"winner"},
 }
@@ -39,6 +39,10 @@ PUBLIC_EVENT_FIELDS = {
 REQUIRED_EVENT_FIELDS = {
     event_type: set(fields) for event_type, fields in PUBLIC_EVENT_FIELDS.items()
 }
+# Persisted V2 ledgers created before hand-end snapshots remain readable. New
+# hand_finished events always include end_stacks, while migration treats the
+# field as an additive public audit value.
+REQUIRED_EVENT_FIELDS["hand_finished"].discard("end_stacks")
 
 EVENT_CHIP_FIELDS = {
     "action": {"amount_added", "street_total", "stack_after", "pot_total"},
@@ -396,7 +400,12 @@ class PokerEngine:
         state.setdefault("raise_closed_for", [])
         state.setdefault("tournament_finished", False)
         state.setdefault("tournament_winner", None)
-        state.setdefault("session_preferences", dict(DEFAULT_SESSION_PREFERENCES))
+        preferences = state.setdefault(
+            "session_preferences", dict(DEFAULT_SESSION_PREFERENCES)
+        )
+        self._validate_session_preferences(preferences, allow_partial=True)
+        for key, default in DEFAULT_SESSION_PREFERENCES.items():
+            preferences.setdefault(key, default)
         npc_names = [
             player.get("name") for player in state.get("players", [])
             if player.get("name") != "You"
@@ -503,6 +512,58 @@ class PokerEngine:
             self.state = original
             raise
 
+    @staticmethod
+    def _validate_session_preferences(preferences, *, allow_partial=False):
+        if type(preferences) is not dict:
+            raise InvalidStateError("session preferences must be a JSON object")
+        unexpected = set(preferences) - set(DEFAULT_SESSION_PREFERENCES)
+        if unexpected:
+            raise InvalidStateError(
+                f"unsupported session preferences: {sorted(unexpected)}"
+            )
+        if not allow_partial:
+            missing = set(DEFAULT_SESSION_PREFERENCES) - set(preferences)
+            if missing:
+                raise InvalidStateError(
+                    f"missing session preferences: {sorted(missing)}"
+                )
+        for key, value in preferences.items():
+            if type(value) is not bool:
+                raise InvalidStateError(
+                    f"session preference {key} must be a boolean"
+                )
+
+    def session_preference(self, key):
+        if key not in DEFAULT_SESSION_PREFERENCES:
+            raise InvalidStateError(f"unsupported session preference: {key}")
+        preferences = self.state.get("session_preferences", {})
+        self._validate_session_preferences(preferences)
+        return preferences[key]
+
+    def set_session_preferences(self, updates):
+        """Validate and atomically persist an exact-boolean preference patch."""
+        if type(updates) is not dict:
+            raise InvalidActionError("preference updates must be a JSON object")
+        unexpected = set(updates) - set(DEFAULT_SESSION_PREFERENCES)
+        if unexpected:
+            raise InvalidActionError(
+                f"unsupported session preferences: {sorted(unexpected)}"
+            )
+        for key, value in updates.items():
+            if type(value) is not bool:
+                raise InvalidActionError(
+                    f"session preference {key} must be a boolean"
+                )
+
+        def transition(state):
+            preferences = dict(state.get("session_preferences", {}))
+            self._validate_session_preferences(preferences)
+            preferences.update(updates)
+            state["session_preferences"] = preferences
+            return copy.deepcopy(preferences)
+
+        return self.apply_and_save(transition)
+
     def pot_total(self, state=None):
         state = self.state if state is None else state
         return state.get("pot", 0) + sum(
@@ -531,6 +592,8 @@ class PokerEngine:
             )
         for field in EVENT_CHIP_FIELDS[event_type]:
             self._require_integer(fields[field], f"event {field}")
+        if "end_stacks" in fields:
+            self._validate_end_stacks(fields["end_stacks"])
 
         event_ids = [event.get("event_id", 0) for event in state.get("event_log", [])]
         event = {
@@ -548,6 +611,7 @@ class PokerEngine:
         players = state.get("players", [])
         self._validate_player_names([player.get("name") for player in players])
         self._validate_cards(state)
+        self._validate_session_preferences(state.get("session_preferences", {}))
         for field in (
             "pot", "initial_total_chips", "current_round_highest_bet",
             "last_raise_increment", "rng_seed", "rng_counter",
@@ -652,11 +716,24 @@ class PokerEngine:
                 )
             for field in EVENT_CHIP_FIELDS[event_type]:
                 self._require_integer(event[field], f"event {field}")
+            if "end_stacks" in event:
+                self._validate_end_stacks(event["end_stacks"])
             if event.get("event_id", 0) <= previous_event_id:
                 raise InvalidStateError("event ids must be monotonic")
             if set(event) - {"event_id", "type", "hand_count"} - PUBLIC_EVENT_FIELDS[event_type]:
                 raise InvalidStateError("event contains private fields")
             previous_event_id = event["event_id"]
+
+    def _validate_end_stacks(self, end_stacks):
+        if type(end_stacks) is not dict:
+            raise InvalidStateError("event end_stacks must be a JSON object")
+        player_names = {player["name"] for player in self.state.get("players", [])}
+        if set(end_stacks) != player_names:
+            raise InvalidStateError("event end_stacks must include every player")
+        for player_name, chips in end_stacks.items():
+            self._require_integer(chips, f"end stack for {player_name}")
+            if chips < 0:
+                raise InvalidStateError(f"negative end stack for {player_name}")
 
     def archive_hand_summary(self, state=None):
         state = self.state if state is None else state
@@ -1063,6 +1140,14 @@ class PokerEngine:
 
     def start_next_hand(self):
         return self.apply_and_save(lambda _state: self._start_next_hand())
+
+    def finalize_completed_hand(self):
+        """Persist lifecycle facts for one finished hand without dealing."""
+        def transition(_state):
+            self._record_completed_hand_lifecycle()
+            self.archive_hand_summary()
+
+        return self.apply_and_save(transition)
 
     def _append_lifecycle_event_once(self, event_type, **fields):
         hand_count = self.state.get("hand_count", 0)
@@ -1793,6 +1878,7 @@ class PokerEngine:
             "hand_finished", deferred_events,
             winners=winners,
             pot_total=0,
+            end_stacks={player["name"]: player["chips"] for player in players},
         )
         return result
 

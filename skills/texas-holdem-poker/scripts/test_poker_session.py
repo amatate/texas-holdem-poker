@@ -257,3 +257,286 @@ class TestSessionLoop(unittest.TestCase):
             [event["player"] for event in result.actions_since_cursor if event["type"] == "action"],
             ["You"],
         )
+
+
+class TestSessionPreferencesAndContinuation(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+
+    def make_engine(
+        self,
+        names=("You", "Alice"),
+        *,
+        seed=1,
+        dealer_button=0,
+        start_chips=1000,
+        suffix="state",
+    ):
+        state_path = Path(self.temporary_directory.name) / f"{suffix}.json"
+        engine = PokerEngine(state_file=state_path)
+        engine.init_game(
+            names,
+            start_chips=start_chips,
+            rng_seed=seed,
+            dealer_button=dealer_button,
+        )
+        # NPC replay currently includes the persisted game identity. Keep this
+        # fixture deterministic until the session init contract owns identity.
+        engine.state["game_id"] = "session-task3-fixture"
+        engine.save_state()
+        return engine
+
+    def test_default_fold_continues_through_finish_and_auto_next_packet(self):
+        """Catches a folded viewer losing the rest of the hand or its end-stack audit."""
+        engine = self.make_engine(
+            ("You", "Alice", "Bob", "Casey"), dealer_button=1, suffix="fold"
+        )
+        session = PokerSession(engine, viewer="You")
+
+        result = session.act("fold", cursor=0)
+
+        events = list(result.actions_since_cursor)
+        finished = [
+            event for event in events
+            if event["type"] == "hand_finished" and event["hand_count"] == 1
+        ]
+        self.assertTrue(result.ok)
+        self.assertTrue(result.hand_finished)
+        self.assertTrue(result.next_hand_started)
+        self.assertEqual(result.public_state["hand_count"], 2)
+        self.assertTrue(any(
+            event["type"] == "action" and event["player"] != "You"
+            for event in events
+            if event["hand_count"] == 1
+        ))
+        self.assertEqual(len(finished), 1)
+        self.assertEqual(
+            sum(finished[0]["end_stacks"].values()),
+            4000,
+        )
+
+    def test_disabled_fold_continuation_stops_then_resume_finishes_hand(self):
+        """Catches continue_after_fold=false being ignored or stranding an NPC turn."""
+        engine = self.make_engine(
+            ("You", "Alice", "Bob", "Casey"), dealer_button=1, suffix="resume"
+        )
+        session = PokerSession(engine, viewer="You")
+        configured = session.configure({
+            "continue_after_fold": False,
+            "auto_next_hand": False,
+        })
+        self.assertTrue(configured.ok)
+
+        stopped = session.act("fold", cursor=0)
+
+        self.assertTrue(stopped.ok)
+        self.assertFalse(stopped.hand_finished)
+        self.assertFalse(stopped.next_hand_started)
+        self.assertEqual(
+            [event["player"] for event in stopped.actions_since_cursor
+             if event["type"] == "action"],
+            ["You"],
+        )
+        self.assertNotEqual(stopped.public_state["current_player_name"], "You")
+
+        resumed = session.resume(cursor=stopped.cursor)
+        self.assertTrue(resumed.ok)
+        self.assertTrue(resumed.hand_finished)
+        self.assertFalse(resumed.next_hand_started)
+        self.assertEqual(resumed.public_state["round"], "finished")
+        self.assertTrue(any(
+            event["type"] == "action" and event["player"] != "You"
+            for event in resumed.actions_since_cursor
+        ))
+        self.assertTrue(any(
+            event["type"] == "hand_finished"
+            for event in resumed.actions_since_cursor
+        ))
+
+    def test_auto_next_preserves_finished_events_and_advances_new_npcs_to_viewer(self):
+        """Catches auto-deal erasing the old snapshot or stopping on a new-hand NPC."""
+        engine = self.make_engine(seed=2, suffix="two-snapshot")
+        session = PokerSession(engine, viewer="You")
+
+        result = session.act("fold", cursor=0)
+
+        self.assertTrue(result.hand_finished)
+        self.assertTrue(result.next_hand_started)
+        self.assertEqual(result.public_state["hand_count"], 2)
+        self.assertEqual(result.public_state["round"], "preflop")
+        self.assertEqual(result.public_state["current_player_name"], "You")
+        old_types = [
+            event["type"] for event in result.actions_since_cursor
+            if event["hand_count"] == 1
+        ]
+        self.assertEqual(
+            old_types,
+            ["action", "uncalled_return", "pot_award", "hand_finished"],
+        )
+        self.assertEqual(
+            [event["player"] for event in result.actions_since_cursor
+             if event["type"] == "action" and event["hand_count"] == 2],
+            ["Alice"],
+        )
+        self.assertIsNotNone(result.legal_actions)
+
+        before_state = copy.deepcopy(engine.state)
+        before_file = engine.state_file.read_bytes()
+        idle = session.resume(cursor=result.cursor)
+        self.assertTrue(idle.ok)
+        self.assertEqual(idle.actions_since_cursor, ())
+        self.assertEqual(idle.legal_actions, result.legal_actions)
+        self.assertEqual(engine.state, before_state)
+        self.assertEqual(engine.state_file.read_bytes(), before_file)
+
+    def test_auto_next_disabled_keeps_real_completed_hand_visible(self):
+        """Catches auto_next_hand=false dealing despite a persisted user preference."""
+        engine = self.make_engine(suffix="no-auto")
+        session = PokerSession(engine, viewer="You")
+        session.configure({"auto_next_hand": False})
+
+        result = session.act("fold", cursor=0)
+
+        self.assertTrue(result.hand_finished)
+        self.assertFalse(result.next_hand_started)
+        self.assertEqual(result.public_state["hand_count"], 1)
+        self.assertEqual(result.public_state["round"], "finished")
+
+    def test_finished_tournament_never_deals_another_hand(self):
+        """Catches auto-next dealing after the rules engine identifies one survivor."""
+        engine = self.make_engine(start_chips=10, seed=1, suffix="tournament")
+        session = PokerSession(engine, viewer="You")
+
+        result = session.act("all in", cursor=0)
+
+        self.assertTrue(result.hand_finished)
+        self.assertTrue(result.tournament_finished)
+        self.assertFalse(result.next_hand_started)
+        self.assertEqual(result.public_state["hand_count"], 1)
+        self.assertEqual(result.public_state["round"], "finished")
+        self.assertEqual(result.public_state["tournament_winner"], "Alice")
+        self.assertEqual(
+            [event["type"] for event in result.actions_since_cursor][-2:],
+            ["elimination", "tournament_finished"],
+        )
+
+    def test_eliminated_viewer_stops_at_boundaries_and_resume_advances_one_hand(self):
+        """Catches spectator mode falsely ending the tournament or running unbounded hands."""
+        engine = self.make_engine(
+            ("You", "Alice", "Bob"),
+            start_chips=30,
+            seed=2,
+            suffix="spectator",
+        )
+        session = PokerSession(engine, viewer="You")
+
+        busted = session.act("all in", cursor=0)
+
+        self.assertTrue(busted.hand_finished)
+        self.assertFalse(busted.tournament_finished)
+        self.assertFalse(busted.next_hand_started)
+        self.assertEqual(busted.public_state["hand_count"], 1)
+        self.assertEqual(busted.public_state["round"], "finished")
+        you = next(
+            player for player in busted.public_state["players"]
+            if player["name"] == "You"
+        )
+        self.assertEqual(you["chips"], 0)
+        self.assertTrue(you["eliminated"])
+
+        watched = session.resume(cursor=busted.cursor)
+
+        self.assertTrue(watched.ok)
+        self.assertTrue(watched.next_hand_started)
+        self.assertTrue(watched.hand_finished)
+        self.assertEqual(watched.public_state["hand_count"], 2)
+        self.assertEqual(watched.public_state["round"], "finished")
+        self.assertTrue(all(
+            event["hand_count"] == 2 for event in watched.actions_since_cursor
+        ))
+
+    def test_configure_is_atomic_persisted_and_public_without_private_state(self):
+        """Catches preference writes being transient, partial, or hidden from renderers."""
+        engine = self.make_engine(suffix="preferences")
+        session = PokerSession(engine, viewer="You")
+
+        result = session.configure({
+            "auto_next_hand": False,
+            "continue_after_fold": False,
+            "show_stacks_after_hand": False,
+        })
+
+        expected = {
+            "auto_next_hand": False,
+            "continue_after_fold": False,
+            "show_stacks_after_hand": False,
+        }
+        self.assertTrue(result.ok)
+        self.assertEqual(dict(result.public_state["session_preferences"]), expected)
+        reloaded = PokerEngine(state_file=engine.state_file)
+        reloaded.load_state()
+        shown = PokerSession(reloaded, viewer="You").show()
+        self.assertEqual(dict(shown.public_state["session_preferences"]), expected)
+        payload = json.dumps(shown.to_dict(), sort_keys=True)
+        self.assertNotIn('"profile"', payload)
+        self.assertNotIn('"memory"', payload)
+
+    def test_invalid_preferences_return_failure_without_state_or_file_changes(self):
+        """Catches unknown keys or truthy non-booleans partially rewriting preferences."""
+        engine = self.make_engine(suffix="bad-preferences")
+        session = PokerSession(engine, viewer="You")
+
+        for updates in (
+            {"auto_next_hand": False, "mystery_mode": True},
+            {"auto_next_hand": 1},
+        ):
+            with self.subTest(updates=updates):
+                before_state = copy.deepcopy(engine.state)
+                before_file = engine.state_file.read_bytes()
+
+                result = session.configure(updates)
+
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error["code"], "INVALID_PREFERENCE")
+                self.assertTrue(result.error["retryable"])
+                self.assertEqual(result.cursor, 0)
+                self.assertEqual(result.actions_since_cursor, ())
+                self.assertEqual(engine.state, before_state)
+                self.assertEqual(engine.state_file.read_bytes(), before_file)
+
+    def test_stack_display_preference_never_removes_hand_end_audit_event(self):
+        """Catches a rendering preference mutating the immutable event ledger."""
+        engine = self.make_engine(suffix="stack-audit")
+        session = PokerSession(engine, viewer="You")
+        session.configure({
+            "auto_next_hand": False,
+            "show_stacks_after_hand": False,
+        })
+
+        result = session.act("fold", cursor=0)
+
+        finished = next(
+            event for event in result.actions_since_cursor
+            if event["type"] == "hand_finished"
+        )
+        self.assertEqual(
+            dict(finished["end_stacks"]),
+            {"You": 995, "Alice": 1005},
+        )
+
+    def test_auto_next_packet_keeps_cursor_complete_private_safe_and_chip_conserving(self):
+        """Catches cross-hand packets skipping ids, leaking strategy state, or losing chips."""
+        engine = self.make_engine(seed=2, suffix="packet")
+        result = PokerSession(engine, viewer="You").act("fold", cursor=0)
+
+        ids = [event["event_id"] for event in result.actions_since_cursor]
+        self.assertEqual(ids, list(range(1, result.cursor + 1)))
+        self.assertEqual(
+            sum(player["chips"] for player in result.public_state["players"])
+            + result.public_state["pot_total"],
+            2000,
+        )
+        payload = json.dumps(result.to_dict(), sort_keys=True)
+        for forbidden in ('"deck"', '"profile"', '"memory"', '"decision_traces"'):
+            self.assertNotIn(forbidden, payload)

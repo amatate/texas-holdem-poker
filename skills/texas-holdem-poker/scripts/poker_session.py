@@ -235,7 +235,13 @@ class PokerSession:
             public_state=public_state,
         )
 
-    def build_result(self, cursor: int) -> SessionResult:
+    def build_result(
+        self,
+        cursor: int,
+        *,
+        hand_finished: bool | None = None,
+        next_hand_started: bool = False,
+    ) -> SessionResult:
         """Project the current engine state into one complete public packet."""
         state = self._public_state()
         try:
@@ -248,8 +254,12 @@ class PokerSession:
             public_state=state,
             actions_since_cursor=events,
             legal_actions=self._legal_actions(state),
-            hand_finished=self._is_hand_finished(state),
+            hand_finished=(
+                self._is_hand_finished(state)
+                if hand_finished is None else hand_finished
+            ),
             tournament_finished=bool(state.get("tournament_finished", False)),
+            next_hand_started=next_hand_started,
             cursor=result_cursor,
         )
 
@@ -289,16 +299,47 @@ class PokerSession:
                 message=str(engine_error.get("message", "poker action was rejected")),
                 retryable=bool(accepted.get("retryable", False)),
             )
+        if (
+            human_action.action == "fold"
+            and not self.engine.session_preference("continue_after_fold")
+        ):
+            return self.build_result(cursor)
         return self.run_until_human_or_end(cursor)
 
-    def run_until_human_or_end(self, cursor: int = 0) -> SessionResult:
-        """Advance NPC turns in order until the viewer acts or the hand ends."""
-        initial_state = self._public_state()
+    def configure(
+        self,
+        updates: dict[str, bool],
+        cursor: int = 0,
+    ) -> SessionResult:
+        """Atomically persist supported session preferences without advancing play."""
+        state = self._public_state()
         try:
-            self._validate_cursor(cursor, initial_state)
+            self._validate_cursor(cursor, state)
         except SessionCursorError as error:
-            return self._cursor_failure(cursor, initial_state, error)
+            return self._cursor_failure(cursor, state, error)
+        try:
+            self.engine.set_session_preferences(updates)
+        except Exception as error:
+            code = getattr(error, "error_code", "INTERNAL_ERROR")
+            if code == "INVALID_ACTION":
+                code = "INVALID_PREFERENCE"
+            return self._failure_result(
+                cursor=cursor,
+                code=code,
+                message=str(error),
+                retryable=code == "INVALID_PREFERENCE",
+            )
+        return self.build_result(cursor)
 
+    def _viewer_has_chips(self, state: Mapping[str, Any] | None = None) -> bool:
+        view = self._public_state() if state is None else state
+        return any(
+            player.get("name") == self.viewer and player.get("chips", 0) > 0
+            for player in view.get("players", [])
+        )
+
+    def _advance_current_hand(self, cursor: int) -> SessionResult | None:
+        """Run only the current hand's NPC turns, returning a failure if one occurs."""
         npc_actions = 0
         while not self._is_hand_finished(self.engine.state):
             current_player = self.engine.get_current_player_name()
@@ -342,4 +383,125 @@ class PokerSession:
                     retryable=False,
                     include_new_events=True,
                 )
+        return None
+
+    def _finalize_completed_hand(self, cursor: int) -> SessionResult | None:
+        try:
+            self.engine.finalize_completed_hand()
+        except Exception as error:
+            return self._failure_result(
+                cursor=cursor,
+                code=getattr(error, "error_code", "INTERNAL_ERROR"),
+                message="completed poker hand could not be finalized",
+                retryable=False,
+                include_new_events=True,
+            )
+        return None
+
+    def finish_packet_and_maybe_deal(
+        self,
+        cursor: int = 0,
+        *,
+        allow_eliminated_deal: bool = False,
+        hand_finished_in_packet: bool = True,
+    ) -> SessionResult:
+        """Finalize one hand, optionally deal once, and preserve both snapshots."""
+        failure = self._finalize_completed_hand(cursor)
+        if failure is not None:
+            return failure
+
+        finished_state = self._public_state()
+        if (
+            finished_state.get("tournament_finished", False)
+            or not self.engine.session_preference("auto_next_hand")
+            or (
+                not self._viewer_has_chips(finished_state)
+                and not allow_eliminated_deal
+            )
+        ):
+            return self.build_result(cursor, hand_finished=True)
+
+        completed_hand_count = finished_state.get("hand_count", 0)
+        try:
+            self.engine.start_next_hand()
+        except Exception as error:
+            return self._failure_result(
+                cursor=cursor,
+                code=getattr(error, "error_code", "INTERNAL_ERROR"),
+                message="next poker hand could not be started",
+                retryable=False,
+                include_new_events=True,
+            )
+        next_hand_started = self.engine.state.get("hand_count") == completed_hand_count + 1
+        if not next_hand_started:
+            return self.build_result(cursor, hand_finished=True)
+
+        failure = self._advance_current_hand(cursor)
+        if failure is not None:
+            return failure
+        new_hand_finished = self._is_hand_finished(self.engine.state)
+        if new_hand_finished:
+            failure = self._finalize_completed_hand(cursor)
+            if failure is not None:
+                return failure
+        return self.build_result(
+            cursor,
+            hand_finished=hand_finished_in_packet or new_hand_finished,
+            next_hand_started=True,
+        )
+
+    def resume(self, cursor: int = 0) -> SessionResult:
+        """Explicitly resume an interrupted NPC turn or one bounded spectator hand."""
+        state = self._public_state()
+        try:
+            self._validate_cursor(cursor, state)
+        except SessionCursorError as error:
+            return self._cursor_failure(cursor, state, error)
+
+        if self._is_hand_finished(state):
+            finished_after_cursor = any(
+                event["type"] == "hand_finished"
+                for event in self.events_after(cursor, state)
+            )
+            return self.finish_packet_and_maybe_deal(
+                cursor,
+                allow_eliminated_deal=True,
+                hand_finished_in_packet=finished_after_cursor,
+            )
+        if state.get("current_player_name") == self.viewer:
+            return self.build_result(cursor)
+
+        spectator_hand = not self._viewer_has_chips(state)
+        failure = self._advance_current_hand(cursor)
+        if failure is not None:
+            return failure
+        if self._is_hand_finished(self.engine.state):
+            if spectator_hand:
+                return self._finish_spectator_hand(cursor)
+            return self.finish_packet_and_maybe_deal(
+                cursor,
+                allow_eliminated_deal=False,
+                hand_finished_in_packet=True,
+            )
+        return self.build_result(cursor)
+
+    def _finish_spectator_hand(self, cursor: int) -> SessionResult:
+        failure = self._finalize_completed_hand(cursor)
+        if failure is not None:
+            return failure
+        return self.build_result(cursor, hand_finished=True)
+
+    def run_until_human_or_end(self, cursor: int = 0) -> SessionResult:
+        """Advance NPC turns in order until the viewer acts or the hand ends."""
+        initial_state = self._public_state()
+        try:
+            self._validate_cursor(cursor, initial_state)
+        except SessionCursorError as error:
+            return self._cursor_failure(cursor, initial_state, error)
+
+        failure = self._advance_current_hand(cursor)
+        if failure is not None:
+            return failure
+        if self._is_hand_finished(self.engine.state):
+            return self.finish_packet_and_maybe_deal(cursor)
         return self.build_result(cursor)

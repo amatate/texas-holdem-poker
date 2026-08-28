@@ -31,6 +31,7 @@ PUBLIC_STATE_FIELDS = (
     "small_blind_index",
     "big_blind_index",
     "last_action_desc",
+    "session_preferences",
     "tournament_finished",
     "tournament_winner",
 )
