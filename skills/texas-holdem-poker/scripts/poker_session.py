@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import argparse
 import json
 from types import MappingProxyType
 from typing import Any, Mapping
 import re
+import sys
 
 from state_views import player_view
 
@@ -24,6 +26,17 @@ class SessionCursorError(ValueError):
     """A non-retryable audit cursor that cannot describe the public ledger."""
 
     code = "INVALID_CURSOR"
+
+
+class CLIUsageError(ValueError):
+    """A retryable command-line shape error that still needs a JSON response."""
+
+
+class SessionArgumentParser(argparse.ArgumentParser):
+    """Keep argparse diagnostics while preventing its non-JSON early exit."""
+
+    def error(self, message: str) -> None:
+        raise CLIUsageError(message)
 
 
 def _freeze(value: Any) -> Any:
@@ -505,3 +518,185 @@ class PokerSession:
         if self._is_hand_finished(self.engine.state):
             return self.finish_packet_and_maybe_deal(cursor)
         return self.build_result(cursor)
+
+
+def _parse_boolean(text: str) -> bool:
+    normalized = text.strip().lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise argparse.ArgumentTypeError("boolean value must be true or false")
+
+
+def _add_cursor(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cursor", type=int, default=0)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the public session command-line interface."""
+    parser = SessionArgumentParser(prog="poker_session.py")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = subparsers.add_parser("init")
+    init_parser.add_argument("--players", required=True)
+    init_parser.add_argument("--seed", type=int, required=True)
+
+    act_parser = subparsers.add_parser("act")
+    act_parser.add_argument("--input", required=True)
+    _add_cursor(act_parser)
+
+    show_parser = subparsers.add_parser("show")
+    _add_cursor(show_parser)
+
+    resume_parser = subparsers.add_parser("resume")
+    _add_cursor(resume_parser)
+
+    configure_parser = subparsers.add_parser("configure")
+    _add_cursor(configure_parser)
+    configure_parser.add_argument("--auto-next-hand", type=_parse_boolean)
+    configure_parser.add_argument("--continue-after-fold", type=_parse_boolean)
+    configure_parser.add_argument("--show-stacks-after-hand", type=_parse_boolean)
+    return parser
+
+
+def _write_packet(result: SessionResult) -> None:
+    print(
+        json.dumps(
+            result.to_dict(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    )
+
+
+def _empty_failure(
+    code: str,
+    message: str,
+    *,
+    retryable: bool,
+    cursor: int = 0,
+) -> SessionResult:
+    return build_session_result(
+        ok=False,
+        cursor=cursor if type(cursor) is int and cursor >= 0 else 0,
+        error={"code": code, "message": message, "retryable": retryable},
+    )
+
+
+def _write_diagnostic(result: SessionResult) -> None:
+    if result.error is not None:
+        print(str(result.error.get("message", "session request failed")), file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one session command and emit one authoritative JSON packet."""
+    from poker_engine import InvalidStateError, PokerEngine
+
+    try:
+        args = build_parser().parse_args(argv)
+    except CLIUsageError as error:
+        result = _empty_failure(
+            "CLI_USAGE", str(error), retryable=True
+        )
+        _write_packet(result)
+        _write_diagnostic(result)
+        return 2
+
+    engine = PokerEngine()
+    try:
+        if args.command == "init":
+            player_names = [name.strip() for name in args.players.split(",")]
+            if player_names.count("You") != 1:
+                raise CLIUsageError("--players must contain You exactly once")
+            engine.init_game(
+                player_names,
+                rng_seed=args.seed,
+                deterministic_game_identity=True,
+            )
+            result = PokerSession(engine, viewer="You").run_until_human_or_end(0)
+        else:
+            if not engine.state_file.exists():
+                result = _empty_failure(
+                    "STATE_NOT_FOUND",
+                    "poker session state does not exist; run init first",
+                    retryable=False,
+                    cursor=args.cursor,
+                )
+                _write_packet(result)
+                _write_diagnostic(result)
+                return 1
+            engine.load_state()
+            session = PokerSession(engine, viewer="You")
+            if args.command == "act":
+                result = session.act(args.input, cursor=args.cursor)
+            elif args.command == "show":
+                result = session.show(cursor=args.cursor)
+            elif args.command == "resume":
+                result = session.resume(cursor=args.cursor)
+            elif args.command == "configure":
+                updates = {
+                    key: value
+                    for key, value in (
+                        ("auto_next_hand", args.auto_next_hand),
+                        ("continue_after_fold", args.continue_after_fold),
+                        ("show_stacks_after_hand", args.show_stacks_after_hand),
+                    )
+                    if value is not None
+                }
+                if not updates:
+                    raise CLIUsageError(
+                        "configure requires at least one preference option"
+                    )
+                result = session.configure(updates, cursor=args.cursor)
+            else:
+                raise CLIUsageError(f"unsupported session command: {args.command}")
+    except CLIUsageError as error:
+        result = _empty_failure(
+            "CLI_USAGE",
+            str(error),
+            retryable=True,
+            cursor=getattr(args, "cursor", 0),
+        )
+        _write_packet(result)
+        _write_diagnostic(result)
+        return 2
+    except InvalidStateError as error:
+        result = _empty_failure(
+            "INVALID_STATE",
+            str(error),
+            retryable=False,
+            cursor=getattr(args, "cursor", 0),
+        )
+        _write_packet(result)
+        _write_diagnostic(result)
+        return 1
+    except OSError:
+        result = _empty_failure(
+            "PERSISTENCE_ERROR",
+            "poker session state could not be read or written",
+            retryable=False,
+            cursor=getattr(args, "cursor", 0),
+        )
+        _write_packet(result)
+        _write_diagnostic(result)
+        return 1
+    except Exception:
+        result = _empty_failure(
+            "INTERNAL_ERROR",
+            "poker session command failed safely",
+            retryable=False,
+            cursor=getattr(args, "cursor", 0),
+        )
+        _write_packet(result)
+        _write_diagnostic(result)
+        return 1
+
+    _write_packet(result)
+    _write_diagnostic(result)
+    return 0 if result.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

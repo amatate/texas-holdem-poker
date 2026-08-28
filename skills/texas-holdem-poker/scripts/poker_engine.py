@@ -302,6 +302,25 @@ class PokerEngine:
         ).hexdigest()
         return f"migrated-{digest[:32]}"
 
+    @staticmethod
+    def _derive_new_game_id(player_names, start_chips, rng_seed, dealer_button):
+        """Own the stable identity used only by explicitly replayable new games."""
+        identity = json.dumps(
+            {
+                "dealer_button": dealer_button,
+                "players": list(player_names),
+                "rng_seed": rng_seed,
+                "start_chips": start_chips,
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(
+            f"poker-v2-replay-game:{identity}".encode("utf-8")
+        ).hexdigest()
+        return f"replay-{digest[:32]}"
+
     def _consume_rng(self, state=None):
         state = self.state if state is None else state
         seed = state.get("rng_seed")
@@ -1133,9 +1152,18 @@ class PokerEngine:
             return self.error_result(error)
         return {"ok": True, "state": state}
 
-    def init_game(self, player_names, start_chips=1000, rng_seed=None, dealer_button=None):
+    def init_game(
+        self,
+        player_names,
+        start_chips=1000,
+        rng_seed=None,
+        dealer_button=None,
+        deterministic_game_identity=False,
+    ):
         player_names = list(player_names)
         self._validate_player_names(player_names)
+        if type(deterministic_game_identity) is not bool:
+            raise InvalidStateError("deterministic_game_identity must be a boolean")
         actual_seed = (
             random.SystemRandom().getrandbits(128)
             if rng_seed is None else rng_seed
@@ -1174,7 +1202,13 @@ class PokerEngine:
         
         self.state = {
             "schema_version": SCHEMA_VERSION,
-            "game_id": str(uuid4()),
+            "game_id": (
+                self._derive_new_game_id(
+                    player_names, start_chips, actual_seed, dealer_button
+                )
+                if deterministic_game_identity
+                else str(uuid4())
+            ),
             "rng_seed": actual_seed,
             "rng_counter": 0,
             "strategy_rng_counter": 0,

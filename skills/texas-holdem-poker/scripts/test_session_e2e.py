@@ -1,0 +1,510 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).with_name("poker_session.py")
+ENGINE_SCRIPT = Path(__file__).with_name("poker_engine.py")
+TOURNAMENT_NAMES = (
+    "You",
+    "Alice",
+    "Bob",
+    "Casey",
+    "Robin",
+    "Morgan",
+    "Drew",
+    "Evan",
+)
+
+
+def deterministic_human_action(packet):
+    """Choose only from the player-safe legal action object."""
+    legal = packet.get("legal_actions") or {}
+    actions = legal.get("actions", [])
+    for preferred in ("all_in", "call", "check", "fold"):
+        if preferred in actions:
+            return "all in" if preferred == "all_in" else preferred
+    if "raise" in actions:
+        return f"raise {legal['min_raise_to']}"
+    raise AssertionError(f"human turn has no supported legal action: {legal!r}")
+
+
+def run_autonomous_tournament(*, state_path, player_count, seed):
+    """Finish one real session tournament without bypassing session actions."""
+    from poker_engine import PokerEngine
+    from poker_session import PokerSession
+
+    engine = PokerEngine(state_file=state_path)
+    engine.init_game(
+        TOURNAMENT_NAMES[:player_count],
+        start_chips=1000,
+        rng_seed=seed,
+        deterministic_game_identity=True,
+    )
+    session = PokerSession(engine, viewer="You")
+    result = session.run_until_human_or_end(cursor=0)
+    cursor = result.cursor
+    action_count = sum(
+        event["type"] == "action" for event in result.actions_since_cursor
+    )
+    invariant_failures = []
+    iterations = 0
+
+    while True:
+        iterations += 1
+        packet = result.to_dict()
+        state = packet["public_state"]
+        context = (
+            f"seed={seed}, hand={state.get('hand_count')}, cursor={cursor}, "
+            f"path={state_path}"
+        )
+        if not packet["ok"]:
+            invariant_failures.append(f"session failure ({context}): {packet['error']}")
+            break
+        visible_total = (
+            sum(player["chips"] for player in state.get("players", []))
+            + state.get("pot_total", 0)
+        )
+        if visible_total != player_count * 1000:
+            invariant_failures.append(
+                f"chip total {visible_total} != {player_count * 1000} ({context})"
+            )
+            break
+        if packet["tournament_finished"]:
+            break
+        if action_count >= 100_000 or iterations >= 100_000:
+            invariant_failures.append(f"action/iteration limit exceeded ({context})")
+            break
+
+        if packet["legal_actions"] is not None:
+            result = session.act(deterministic_human_action(packet), cursor=cursor)
+        else:
+            result = session.resume(cursor=cursor)
+        action_count += sum(
+            event["type"] == "action" for event in result.actions_since_cursor
+        )
+        cursor = result.cursor
+
+    final_state = result.to_dict()["public_state"]
+    return {
+        "action_count": action_count,
+        "final_chip_total": sum(
+            player["chips"] for player in final_state.get("players", [])
+        ) + final_state.get("pot_total", 0),
+        "hand_count": final_state.get("hand_count", 0),
+        "remaining_players": sum(
+            player["chips"] > 0 for player in final_state.get("players", [])
+        ),
+        "invariant_failures": invariant_failures,
+        "cursor": cursor,
+        "state_path": str(state_path),
+    }
+
+
+class SessionCLITestCase(unittest.TestCase):
+    def run_cli(self, state_file, *args, script=SCRIPT):
+        env = {**os.environ, "POKER_STATE_FILE": str(state_file)}
+        return subprocess.run(
+            [sys.executable, str(script), *args],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def parse_single_json(self, completed):
+        lines = completed.stdout.splitlines()
+        self.assertEqual(
+            len(lines),
+            1,
+            msg=f"stdout must contain exactly one JSON object: {completed.stdout!r}",
+        )
+        payload = json.loads(lines[0])
+        self.assertIs(type(payload), dict)
+        return payload
+
+
+class TestSessionCLI(SessionCLITestCase):
+    def test_init_emits_one_player_safe_packet_after_running_npcs(self):
+        """Catches session init omitting JSON, leaking private state, or stopping on an NPC."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "game.json"
+
+            completed = self.run_cli(
+                state_file,
+                "init",
+                "--players",
+                "You,Alice,Bob",
+                "--seed",
+                "141",
+            )
+
+            packet = self.parse_single_json(completed)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue(packet["ok"])
+            self.assertTrue(state_file.exists())
+            self.assertTrue(
+                packet["tournament_finished"]
+                or packet["hand_finished"]
+                or packet["public_state"]["current_player_name"] == "You"
+            )
+            encoded = completed.stdout
+            for private_field in (
+                '"profile"',
+                '"memory"',
+                '"decision_traces"',
+                '"deck"',
+                '"rng_seed"',
+                '"strategy_rng_counter"',
+            ):
+                self.assertNotIn(private_field, encoded)
+
+    def test_show_is_read_only_and_act_returns_the_complete_public_delta(self):
+        """Catches show consuming RNG/state or act bypassing the complete session packet."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "game.json"
+            initialized = self.run_cli(
+                state_file,
+                "init",
+                "--players",
+                "You,Alice,Bob",
+                "--seed",
+                "143",
+            )
+            first = self.parse_single_json(initialized)
+            before_show = state_file.read_bytes()
+
+            shown = self.run_cli(
+                state_file, "show", "--cursor", str(first["cursor"])
+            )
+
+            show_packet = self.parse_single_json(shown)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertEqual(state_file.read_bytes(), before_show)
+            self.assertEqual(show_packet["actions_since_cursor"], [])
+            self.assertEqual(show_packet["cursor"], first["cursor"])
+
+            actions = show_packet["legal_actions"]["actions"]
+            action = "call" if "call" in actions else "check"
+            acted = self.run_cli(
+                state_file,
+                "act",
+                "--input",
+                action,
+                "--cursor",
+                str(show_packet["cursor"]),
+            )
+
+            action_packet = self.parse_single_json(acted)
+            self.assertEqual(acted.returncode, 0, acted.stderr)
+            self.assertTrue(action_packet["ok"])
+            event_ids = [
+                event["event_id"]
+                for event in action_packet["actions_since_cursor"]
+            ]
+            self.assertEqual(
+                event_ids,
+                list(range(show_packet["cursor"] + 1, action_packet["cursor"] + 1)),
+            )
+            self.assertTrue(
+                action_packet["hand_finished"]
+                or action_packet["tournament_finished"]
+                or action_packet["public_state"]["current_player_name"] == "You"
+            )
+
+    def test_configure_and_resume_persist_exact_booleans_and_advance_a_folded_hand(self):
+        """Catches CLI preferences being truthy strings or resume failing to recover NPC play."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "game.json"
+            initialized = self.run_cli(
+                state_file,
+                "init",
+                "--players",
+                "You,Alice,Bob,Casey",
+                "--seed",
+                "144",
+            )
+            first = self.parse_single_json(initialized)
+
+            configured = self.run_cli(
+                state_file,
+                "configure",
+                "--continue-after-fold",
+                "false",
+                "--auto-next-hand",
+                "false",
+                "--show-stacks-after-hand",
+                "false",
+                "--cursor",
+                str(first["cursor"]),
+            )
+            configured_packet = self.parse_single_json(configured)
+            self.assertEqual(configured.returncode, 0, configured.stderr)
+            self.assertEqual(
+                configured_packet["public_state"]["session_preferences"],
+                {
+                    "auto_next_hand": False,
+                    "continue_after_fold": False,
+                    "show_stacks_after_hand": False,
+                },
+            )
+
+            folded = self.run_cli(
+                state_file,
+                "act",
+                "--input",
+                "fold",
+                "--cursor",
+                str(configured_packet["cursor"]),
+            )
+            folded_packet = self.parse_single_json(folded)
+            self.assertEqual(folded.returncode, 0, folded.stderr)
+            self.assertFalse(folded_packet["hand_finished"])
+            self.assertNotEqual(
+                folded_packet["public_state"]["current_player_name"], "You"
+            )
+
+            resumed = self.run_cli(
+                state_file,
+                "resume",
+                "--cursor",
+                str(folded_packet["cursor"]),
+            )
+            resumed_packet = self.parse_single_json(resumed)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertTrue(resumed_packet["ok"])
+            self.assertTrue(resumed_packet["hand_finished"])
+            self.assertTrue(any(
+                event["type"] == "action" and event["player"] != "You"
+                for event in resumed_packet["actions_since_cursor"]
+            ))
+
+    def test_invalid_boolean_and_cursor_emit_retry_contract_without_rewriting_state(self):
+        """Catches CLI parse/cursor errors printing non-JSON or partially persisting state."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "game.json"
+            initialized = self.run_cli(
+                state_file,
+                "init",
+                "--players",
+                "You,Alice,Bob",
+                "--seed",
+                "145",
+            )
+            first = self.parse_single_json(initialized)
+            before = state_file.read_bytes()
+
+            malformed = self.run_cli(
+                state_file,
+                "configure",
+                "--auto-next-hand",
+                "maybe",
+                "--cursor",
+                str(first["cursor"]),
+            )
+            malformed_packet = self.parse_single_json(malformed)
+            self.assertEqual(malformed.returncode, 2)
+            self.assertEqual(malformed_packet["error"]["code"], "CLI_USAGE")
+            self.assertTrue(malformed_packet["error"]["retryable"])
+            self.assertNotEqual(malformed.stderr, "")
+            self.assertEqual(state_file.read_bytes(), before)
+
+            bad_cursor = self.run_cli(
+                state_file,
+                "show",
+                "--cursor",
+                str(first["cursor"] + 100),
+            )
+            cursor_packet = self.parse_single_json(bad_cursor)
+            self.assertEqual(bad_cursor.returncode, 1)
+            self.assertEqual(cursor_packet["error"]["code"], "INVALID_CURSOR")
+            self.assertFalse(cursor_packet["error"]["retryable"])
+            self.assertEqual(state_file.read_bytes(), before)
+
+    def test_missing_state_is_one_nonretryable_player_safe_error(self):
+        """Catches load failures becoming tracebacks, empty stdout, or raw-state output."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "missing.json"
+
+            completed = self.run_cli(state_file, "show", "--cursor", "0")
+
+            packet = self.parse_single_json(completed)
+            self.assertEqual(completed.returncode, 1)
+            self.assertEqual(packet["error"]["code"], "STATE_NOT_FOUND")
+            self.assertFalse(packet["error"]["retryable"])
+            self.assertEqual(packet["public_state"], {})
+            self.assertNotIn("Traceback", completed.stderr)
+
+    def test_same_seed_players_and_action_script_replay_byte_identically(self):
+        """Catches random game identity perturbing cards, NPC choices, and output bytes."""
+        def replay_snapshot(raw_state):
+            summaries = raw_state["hand_summaries"]
+            return {
+                "events": raw_state["event_log"],
+                "community_cards": [row["community_cards"] for row in summaries],
+                "payouts": [row["gross_payouts"] for row in summaries],
+                "end_stacks": [row["final_stacks"] for row in summaries],
+                "profiles": {
+                    player["name"]: player["profile"]
+                    for player in raw_state["players"]
+                    if player["name"] != "You"
+                },
+                "decision_sequence": {
+                    player["name"]: [
+                        {
+                            "action": trace["action"],
+                            "amount": trace["amount"],
+                            "hand_count": trace["hand_count"],
+                            "street": trace["street"],
+                            "strategy_rng_counter": trace["strategy_rng_counter"],
+                        }
+                        for trace in player["decision_traces"]
+                    ]
+                    for player in raw_state["players"]
+                    if player["name"] != "You"
+                },
+            }
+
+        def run_scripted_game(directory):
+            state_file = Path(directory) / "game.json"
+            outputs = []
+            initialized = self.run_cli(
+                state_file,
+                "init",
+                "--players",
+                "You,Alice,Bob",
+                "--seed",
+                "142",
+            )
+            first = self.parse_single_json(initialized)
+            self.assertEqual(initialized.returncode, 0, initialized.stderr)
+            outputs.append(initialized.stdout.encode("utf-8"))
+
+            acted = self.run_cli(
+                state_file,
+                "act",
+                "--input",
+                "all in",
+                "--cursor",
+                str(first["cursor"]),
+            )
+            second = self.parse_single_json(acted)
+            self.assertEqual(acted.returncode, 0, acted.stderr)
+            self.assertTrue(second["ok"])
+            outputs.append(acted.stdout.encode("utf-8"))
+            state_bytes = state_file.read_bytes()
+            raw_state = json.loads(state_bytes)
+            return {
+                "outputs": outputs,
+                "state_bytes": state_bytes,
+                "packets": [first, second],
+                "snapshot": replay_snapshot(raw_state),
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as first_dir,
+            tempfile.TemporaryDirectory() as second_dir,
+        ):
+            first_run = run_scripted_game(first_dir)
+            second_run = run_scripted_game(second_dir)
+
+        self.assertEqual(first_run["outputs"], second_run["outputs"])
+        self.assertEqual(first_run["state_bytes"], second_run["state_bytes"])
+        self.assertEqual(first_run["packets"], second_run["packets"])
+        self.assertEqual(first_run["snapshot"], second_run["snapshot"])
+        self.assertGreaterEqual(len(first_run["snapshot"]["events"]), 1)
+        self.assertGreaterEqual(len(first_run["snapshot"]["community_cards"]), 1)
+        self.assertTrue(first_run["snapshot"]["profiles"])
+        self.assertTrue(any(
+            traces
+            for traces in first_run["snapshot"]["decision_sequence"].values()
+        ))
+
+
+class TestEngineIdentityCompatibility(SessionCLITestCase):
+    def test_engine_can_own_a_deterministic_identity_for_session_replay(self):
+        """Catches replay identity being derived outside the authoritative engine."""
+        from poker_engine import PokerEngine
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = PokerEngine(state_file=Path(directory) / "first.json")
+            second = PokerEngine(state_file=Path(directory) / "second.json")
+            first.init_game(
+                ["You", "Alice", "Bob"],
+                rng_seed=142,
+                deterministic_game_identity=True,
+            )
+            second.init_game(
+                ["You", "Alice", "Bob"],
+                rng_seed=142,
+                deterministic_game_identity=True,
+            )
+
+            self.assertEqual(first.state["game_id"], second.state["game_id"])
+            first_bytes = first.state_file.read_bytes()
+            self.assertEqual(first_bytes, second.state_file.read_bytes())
+            self.assertGreater(len(first_bytes), 0)
+
+    def test_default_engine_identity_remains_random_and_legacy_cli_still_runs(self):
+        """Catches deterministic session identity changing default engine/legacy behavior."""
+        from poker_engine import PokerEngine
+
+        with tempfile.TemporaryDirectory() as directory:
+            first_path = Path(directory) / "first.json"
+            second_path = Path(directory) / "second.json"
+            first = PokerEngine(state_file=first_path)
+            second = PokerEngine(state_file=second_path)
+            first.init_game(["You", "Alice"], rng_seed=17)
+            second.init_game(["You", "Alice"], rng_seed=17)
+            self.assertNotEqual(first.state["game_id"], second.state["game_id"])
+
+            legacy_init = self.run_cli(
+                first_path,
+                "init",
+                "--players",
+                "You,Alice",
+                "--seed",
+                "18",
+                script=ENGINE_SCRIPT,
+            )
+            self.assertEqual(legacy_init.returncode, 0, legacy_init.stderr)
+            self.assertIn("public", json.loads(legacy_init.stdout))
+
+            legacy_show = self.run_cli(first_path, "show", script=ENGINE_SCRIPT)
+            self.assertEqual(legacy_show.returncode, 0, legacy_show.stderr)
+            self.assertIn("public", json.loads(legacy_show.stdout))
+
+
+class TestTournamentSmoke(unittest.TestCase):
+    def test_seeded_five_to_eight_player_tournaments_finish_without_stall_or_chip_loss(self):
+        """Catches session stalls, spectator dead ends, chip loss, or multiple survivors."""
+        with tempfile.TemporaryDirectory() as directory:
+            for player_count in range(5, 9):
+                seed = 500 + player_count
+                state_path = Path(directory) / f"tournament-{player_count}.json"
+                with self.subTest(player_count=player_count, seed=seed):
+                    result = run_autonomous_tournament(
+                        state_path=state_path,
+                        player_count=player_count,
+                        seed=seed,
+                    )
+                    failure_context = (
+                        f"seed={seed}, hand={result['hand_count']}, "
+                        f"cursor={result['cursor']}, path={result['state_path']}"
+                    )
+                    self.assertLess(result["action_count"], 100_000, failure_context)
+                    self.assertEqual(
+                        result["final_chip_total"],
+                        player_count * 1000,
+                        failure_context,
+                    )
+                    self.assertEqual(result["remaining_players"], 1, failure_context)
+                    self.assertEqual(result["invariant_failures"], [], failure_context)
+
+
+if __name__ == "__main__":
+    unittest.main()
