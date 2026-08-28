@@ -832,6 +832,124 @@ class TestSessionRendering(unittest.TestCase):
         engine.state["initial_total_chips"] = 3000
         engine.execute_showdown()
 
+    def test_npc_turn_show_renders_current_snapshot_without_legal_actions(self):
+        """Catches a read-only NPC-turn packet rendering as an empty response."""
+        engine = self.make_engine(
+            ("You", "Alice", "Bob"),
+            dealer_button=1,
+            suffix="npc-current-state",
+        )
+        self.assertEqual(engine.get_current_player_name(), "Alice")
+        result = PokerSession(engine, viewer="You").show(cursor=0)
+        self.assertIsNone(result.legal_actions)
+
+        rendered = render_session_result(result)
+
+        own_cards = engine.player_by_name("You")["hole_cards"]
+        self.assertIn("Current hand: 1 — Preflop", rendered)
+        self.assertIn("Board: —", rendered)
+        self.assertIn("Pot: 15", rendered)
+        self.assertIn("Current stacks: You 990 | Alice 1000 | Bob 995", rendered)
+        self.assertIn("Your cards: " + " ".join(own_cards), rendered)
+        self.assertIn("To act: Alice", rendered)
+        self.assertNotIn("Legal actions:", rendered)
+
+    def test_finished_eliminated_viewer_packet_still_renders_current_snapshot(self):
+        """Catches a finished spectator packet hiding the final public table and viewer cards."""
+        engine = self.make_engine(
+            start_chips=10,
+            seed=1,
+            suffix="finished-current-state",
+        )
+        result = PokerSession(engine, viewer="You").act("all in", cursor=0)
+        self.assertTrue(result.tournament_finished)
+        self.assertIsNone(result.legal_actions)
+
+        rendered = render_session_result(result)
+
+        own_player = next(
+            player for player in result.public_state["players"]
+            if player["name"] == "You"
+        )
+        self.assertIn("Current hand: 1 — Finished", rendered)
+        self.assertIn("Board:", rendered)
+        self.assertIn("Pot: 0", rendered)
+        self.assertIn("Current stacks: You 0 | Alice 20", rendered)
+        self.assertIn("Your cards: " + " ".join(own_player["hole_cards"]), rendered)
+        self.assertNotIn("Legal actions:", rendered)
+
+    def test_finished_snapshot_labels_the_actual_session_viewers_cards(self):
+        """Catches showdown rendering hard-coding You as the viewer when several hands are public."""
+        engine = self.make_engine(
+            start_chips=10,
+            seed=1,
+            suffix="named-viewer-current-state",
+        )
+        PokerSession(engine, viewer="You").act("all in", cursor=0)
+        result = PokerSession(engine, viewer="Alice").show(cursor=0)
+
+        rendered = render_session_result(result)
+
+        alice_cards = " ".join(engine.player_by_name("Alice")["hole_cards"])
+        you_cards = " ".join(engine.player_by_name("You")["hole_cards"])
+        self.assertIn("Your cards: " + alice_cards, rendered)
+        self.assertNotIn("Your cards: " + you_cards, rendered)
+
+    def test_error_packet_renders_each_event_then_current_snapshot_then_safe_error(self):
+        """Catches error handling dropping current state or replaying its public event slice."""
+        packet = make_session_result(
+            ok=False,
+            public_state={
+                "schema_version": 2,
+                "hand_count": 1,
+                "round": "preflop",
+                "community_cards": [],
+                "pot_total": 25,
+                "current_player_name": "Alice",
+                "players": [
+                    {"name": "You", "chips": 990, "hole_cards": ["Ah", "Kd"]},
+                    {"name": "Alice", "chips": 985, "profile": "private"},
+                ],
+            },
+            actions_since_cursor=(
+                {
+                    "event_id": 1,
+                    "event_schema_version": 2,
+                    "type": "action",
+                    "hand_count": 1,
+                    "player": "You",
+                    "action": "call",
+                    "amount_added": 10,
+                    "street_total": 10,
+                    "pot_total": 25,
+                    "stack_after": 990,
+                },
+            ),
+            legal_actions=None,
+            cursor=1,
+            error={
+                "code": "NPC_STRATEGY_ERROR",
+                "message": "NPC strategy could not safely select an action",
+                "retryable": False,
+                "internal": "private trace",
+            },
+        )
+
+        rendered = render_session_result(packet)
+
+        event_line = "#1 [Hand 1] You calls"
+        current_line = "Current hand: 1 — Preflop"
+        error_line = "Error NPC_STRATEGY_ERROR:"
+        self.assertEqual(rendered.count(event_line), 1)
+        self.assertIn(current_line, rendered)
+        self.assertIn(error_line, rendered)
+        self.assertLess(rendered.index(event_line), rendered.index(current_line))
+        self.assertLess(rendered.index(current_line), rendered.index(error_line))
+        self.assertIn("Your cards: Ah Kd", rendered)
+        self.assertIn("To act: Alice", rendered)
+        self.assertNotIn("private trace", rendered)
+        self.assertNotIn("private", rendered)
+
     def test_real_showdown_auto_next_renders_all_events_before_new_hand_state(self):
         """Catches old-hand settlement being omitted or printed after the new deal."""
         _engine, result, _packets = self.play_controlled_showdown_with_auto_next()

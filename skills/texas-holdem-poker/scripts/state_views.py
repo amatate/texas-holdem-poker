@@ -166,6 +166,7 @@ def player_view(state, viewer):
         player for player in view["players"] if player.get("name") == viewer
     )
     public_player["hole_cards"] = copy.deepcopy(own_player.get("hole_cards", []))
+    view["viewer_name"] = viewer
     view["legal_actions"] = (
         legal_actions_for_state(state, viewer)
         if _current_player_name(state) == viewer

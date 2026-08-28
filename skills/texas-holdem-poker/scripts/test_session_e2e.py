@@ -230,6 +230,48 @@ class TestSessionCLI(SessionCLITestCase):
                     self.assertFalse(packet["error"]["retryable"])
                     self.assertIn("usage:", completed.stderr.lower())
 
+    def test_init_rejects_four_and_nine_players_without_creating_or_overwriting_state(self):
+        """Catches session init accepting an out-of-contract table or touching its state file."""
+        invalid_tables = (
+            "You,Alice,Bob,Casey",
+            "You,Alice,Bob,Casey,Robin,Morgan,Drew,Evan,Fran",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for index, players in enumerate(invalid_tables):
+                with self.subTest(players=players, existing=False):
+                    state_file = Path(directory) / f"missing-{index}.json"
+                    completed = self.run_cli(
+                        state_file,
+                        "init",
+                        "--players",
+                        players,
+                        "--seed",
+                        "140",
+                    )
+                    packet = self.parse_single_json(completed)
+                    self.assertEqual(completed.returncode, 2)
+                    self.assertFalse(packet["ok"])
+                    self.assertEqual(packet["error"]["code"], "CLI_USAGE")
+                    self.assertTrue(packet["error"]["retryable"])
+                    self.assertFalse(state_file.exists())
+
+                with self.subTest(players=players, existing=True):
+                    state_file = Path(directory) / f"existing-{index}.json"
+                    sentinel = b"existing session must not be overwritten"
+                    state_file.write_bytes(sentinel)
+                    completed = self.run_cli(
+                        state_file,
+                        "init",
+                        "--players",
+                        players,
+                        "--seed",
+                        "140",
+                    )
+                    packet = self.parse_single_json(completed)
+                    self.assertEqual(completed.returncode, 2)
+                    self.assertEqual(packet["error"]["code"], "CLI_USAGE")
+                    self.assertEqual(state_file.read_bytes(), sentinel)
+
     def test_init_emits_one_player_safe_packet_after_running_npcs(self):
         """Catches session init omitting JSON, leaking private state, or stopping on an NPC."""
         with tempfile.TemporaryDirectory() as directory:
@@ -239,7 +281,7 @@ class TestSessionCLI(SessionCLITestCase):
                 state_file,
                 "init",
                 "--players",
-                "You,Alice,Bob",
+                "You,Alice,Bob,Casey,Robin",
                 "--seed",
                 "141",
             )
@@ -272,7 +314,7 @@ class TestSessionCLI(SessionCLITestCase):
                 state_file,
                 "init",
                 "--players",
-                "You,Alice,Bob",
+                "You,Alice,Bob,Casey,Robin",
                 "--seed",
                 "143",
             )
@@ -325,7 +367,7 @@ class TestSessionCLI(SessionCLITestCase):
                 state_file,
                 "init",
                 "--players",
-                "You,Alice,Bob,Casey",
+                "You,Alice,Bob,Casey,Robin",
                 "--seed",
                 "144",
             )
@@ -392,7 +434,7 @@ class TestSessionCLI(SessionCLITestCase):
                 state_file,
                 "init",
                 "--players",
-                "You,Alice,Bob",
+                "You,Alice,Bob,Casey,Robin",
                 "--seed",
                 "145",
             )
@@ -424,6 +466,58 @@ class TestSessionCLI(SessionCLITestCase):
             self.assertEqual(bad_cursor.returncode, 1)
             self.assertEqual(cursor_packet["error"]["code"], "INVALID_CURSOR")
             self.assertFalse(cursor_packet["error"]["retryable"])
+            self.assertEqual(state_file.read_bytes(), before)
+
+    def test_invalid_cursor_recovers_with_last_valid_cursor_or_rebuilds_from_zero(self):
+        """Characterizes read-only recovery without adopting the echoed invalid cursor."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "game.json"
+            initialized = self.run_cli(
+                state_file,
+                "init",
+                "--players",
+                "You,Alice,Bob,Casey,Robin",
+                "--seed",
+                "147",
+            )
+            first = self.parse_single_json(initialized)
+            self.assertEqual(initialized.returncode, 0, initialized.stderr)
+            self.assertGreater(first["cursor"], 0)
+            last_valid_cursor = first["cursor"]
+            before = state_file.read_bytes()
+
+            invalid_value = last_valid_cursor + 100
+            rejected = self.run_cli(
+                state_file,
+                "show",
+                "--cursor",
+                str(invalid_value),
+            )
+            rejected_packet = self.parse_single_json(rejected)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertEqual(rejected_packet["error"]["code"], "INVALID_CURSOR")
+            self.assertEqual(rejected_packet["cursor"], invalid_value)
+
+            resumed = self.run_cli(
+                state_file,
+                "show",
+                "--cursor",
+                str(last_valid_cursor),
+            )
+            resumed_packet = self.parse_single_json(resumed)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertTrue(resumed_packet["ok"])
+            self.assertEqual(resumed_packet["cursor"], last_valid_cursor)
+            self.assertEqual(resumed_packet["actions_since_cursor"], [])
+
+            rebuilt = self.run_cli(state_file, "show", "--cursor", "0")
+            rebuilt_packet = self.parse_single_json(rebuilt)
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+            self.assertEqual(
+                [event["event_id"] for event in rebuilt_packet["actions_since_cursor"]],
+                list(range(1, last_valid_cursor + 1)),
+            )
+            self.assertEqual(rebuilt_packet["cursor"], last_valid_cursor)
             self.assertEqual(state_file.read_bytes(), before)
 
     def test_missing_state_is_one_nonretryable_player_safe_error(self):
@@ -503,7 +597,7 @@ class TestSessionCLI(SessionCLITestCase):
                 state_file,
                 "init",
                 "--players",
-                "You,Alice,Bob",
+                "You,Alice,Bob,Casey,Robin",
                 "--seed",
                 "142",
             )

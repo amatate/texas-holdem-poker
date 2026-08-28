@@ -46,7 +46,11 @@ python3 skills/texas-holdem-poker/scripts/poker_session.py configure \
   --show-stacks-after-hand true --cursor 18
 ```
 
+Session `init` accepts 5-8 players with `You` exactly once. An invalid table size returns one structured `CLI_USAGE` JSON response without creating or replacing the state file.
+
 `raise 100` means **raise to 100** for the current street. `all in` is a dedicated action. Each command emits one authoritative JSON object to stdout; retain the returned `cursor` and render every `actions_since_cursor` event once in order. `show` is read-only. `resume` is the explicit, bounded recovery/spectator command.
+
+For an `INVALID_CURSOR` response only, do not adopt its echoed invalid cursor. Retry read-only `show` from the last known valid cursor, or from `0` when none is known, then retain the successful cursor. Current public board, pot, stacks, viewer cards, and actor remain renderable even when no legal user action exists or an error is returned.
 
 The three preferences default to true: automatically deal the next hand, continue public play after the user folds, and show the archived stacks at every hand end.
 
@@ -131,7 +135,11 @@ python3 skills/texas-holdem-poker/scripts/poker_session.py configure \
   --show-stacks-after-hand true --cursor 18
 ```
 
+会话 `init` 只接受 5-8 人，且 `You` 必须恰好出现一次。人数越界时只返回一个结构化 `CLI_USAGE` JSON，不创建或覆盖存档。
+
 `raise 100` 表示本街**加注到 100**，而不是再增加 100；`all in` 是独立动作。每条命令只在 stdout 输出一个权威 JSON；下一次调用必须带上最新 `cursor`，并按顺序、恰好一次展示全部 `actions_since_cursor`。`show` 只读，`resume` 仅用于显式、有限的恢复或旁观推进。
+
+只有 `INVALID_CURSOR` 例外：不要采用错误包中原样回显的非法 cursor；应使用最后一个已知有效 cursor 执行只读 `show`，若没有则从 `0` 重建公开账本，再保存成功响应的 cursor。即使没有合法玩家动作或返回了错误，也应展示玩家可见的当前公共牌、底池、筹码、本人底牌和当前行动者。
 
 三个偏好默认都是 `true`：一手结束后自动发下一手、玩家弃牌后继续展示公开过程、每手结束展示归档筹码。固定代码版本下，相同种子、玩家列表、偏好变化与玩家动作脚本可重放相同的公开过程。
 

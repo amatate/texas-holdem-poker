@@ -693,6 +693,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "init":
             player_names = [name.strip() for name in args.players.split(",")]
+            if not 5 <= len(player_names) <= 8:
+                raise CLIUsageError("--players must contain 5 to 8 players")
             if player_names.count("You") != 1:
                 raise CLIUsageError("--players must contain You exactly once")
             engine.init_game(

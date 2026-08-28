@@ -14,7 +14,7 @@ POKER_STATE_FILE=/absolute/path/session.json python3 scripts/poker_session.py re
 POKER_STATE_FILE=/absolute/path/session.json python3 scripts/poker_session.py configure --auto-next-hand false --cursor 25
 ```
 
-`init` requires 5-8 unique players with `You` exactly once and an integer seed. It deals and runs NPCs until the user acts or a bounded hand/tournament end. The session layer assigns and persists hidden NPC preferences.
+`init` accepts only 5-8 unique players with `You` exactly once and an integer seed. A request outside that range is a structured `CLI_USAGE` failure and must not create or replace the state file. Ask the user for a valid size; do not silently add or remove seats. A valid init deals and runs NPCs until the user acts or a bounded hand/tournament end. The session layer assigns and persists hidden NPC preferences.
 
 `act` accepts one of `fold`, `check`, `call`, `raise N`, or `all in`. `N` is the target total for the current street, not chips added. Use only actions and raise bounds in the latest non-null `legal_actions`. If one message contains multiple future actions, submit only the currently applicable first action; do not consume another until a new packet confirms its legality.
 
@@ -37,9 +37,11 @@ ok, public_state, actions_since_cursor, legal_actions,
 hand_finished, tournament_finished, next_hand_started, cursor, error
 ```
 
-Pass the latest returned `cursor` to the next command and replace the saved cursor with every response's cursor, including failures. Render all `actions_since_cursor` events in listed order, once each. Event IDs are the audit order; do not reorder, collapse, or reconstruct them from the current table.
+Pass the latest returned `cursor` to the next command and normally replace the saved cursor with every response's cursor, including failures. Render all `actions_since_cursor` events in listed order, once each. Event IDs are the audit order; do not reorder, collapse, or reconstruct them from the current table.
 
-If `ok` is false, render `error.code`, `error.message`, retryability, and returned legal actions. Do not automatically repeat a mutating command. Invalid/rejected user input neither advances NPCs nor changes the accepted action history.
+`INVALID_CURSOR` is the sole exception: its packet echoes the rejected input value, which is not a valid recovery cursor. Keep the last known valid cursor and run read-only `show` with it. If no valid cursor is known, run read-only `show --cursor 0` to rebuild the complete public audit, then retain that successful response's cursor. Never retry a mutating command merely to recover a cursor.
+
+If `ok` is false, render returned events once, then the player-safe current snapshot, then `error.code`, `error.message`, and retryability. Legal actions appear only when returned. Do not automatically repeat a mutating command. Invalid/rejected user input neither advances NPCs nor changes the accepted action history.
 
 Ask the user for an action only when `legal_actions` is an object. When it is null, do not invent a human turn. Normal `act` already runs intervening NPCs. Use `resume` only when explicit continuation/recovery is appropriate.
 
@@ -61,7 +63,7 @@ When one packet completes a hand and starts another, preserve event order: old-h
 
 A showdown exposes only the non-folded hands returned in `showdown_player` events. A hand won by folds has no public opponent cards. Pot-award events do not contain pot eligibility or main/side labels; list the actual awards and returns without inventing those details.
 
-After events, render the current public board, pot, stacks, viewer cards, player to act, and legal actions when present. Respect `show_stacks_after_hand=false` while preserving the immutable audit event.
+After events, always render the current public board, pot, stacks, viewer cards, and player to act when supplied—even during an NPC turn, after elimination/finish, or on an error. Render legal actions only when present. Respect `show_stacks_after_hand=false` while preserving the immutable audit event.
 
 ## Privacy and authority boundary
 

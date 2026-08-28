@@ -252,10 +252,20 @@ def _render_current_state(packet: Mapping[str, Any]) -> list[str]:
     schema_version = state.get("schema_version")
     if schema_version not in (None, SCHEMA_VERSION):
         return [f"[Unsupported public state schema version: {schema_version}]"]
+    if not any(
+        field in state
+        for field in (
+            "hand_count",
+            "round",
+            "community_cards",
+            "pot_total",
+            "players",
+            "current_player_name",
+        )
+    ):
+        return []
 
     legal_line = _render_legal_actions(packet.get("legal_actions"))
-    if legal_line is None:
-        return []
     hand_count = state.get("hand_count", "?")
     round_name = STREET_LABELS.get(
         str(state.get("round", "")), str(state.get("round", "unknown")).title()
@@ -267,15 +277,23 @@ def _render_current_state(packet: Mapping[str, Any]) -> list[str]:
 
     players = state.get("players", [])
     if isinstance(players, Sequence) and not isinstance(players, (str, bytes)):
-        visible_hands = [
-            player.get("hole_cards")
+        visible_players = [
+            player
             for player in players
             if isinstance(player, Mapping) and "hole_cards" in player
         ]
-        if len(visible_hands) == 1:
+        viewer_name = state.get("viewer_name", "You")
+        viewer = next(
+            (
+                player for player in visible_players
+                if player.get("name") == viewer_name
+            ),
+            visible_players[0] if len(visible_players) == 1 else None,
+        )
+        if viewer is not None:
             lines.append(
                 "Your cards: "
-                + " ".join(str(card) for card in visible_hands[0])
+                + " ".join(str(card) for card in viewer["hole_cards"])
             )
         lines.append(f"Pot: {state.get('pot_total', 0)}")
         stacks = " | ".join(
@@ -289,7 +307,8 @@ def _render_current_state(packet: Mapping[str, Any]) -> list[str]:
     current_player = state.get("current_player_name")
     if current_player is not None:
         lines.append(f"To act: {current_player}")
-    lines.append(legal_line)
+    if legal_line is not None:
+        lines.append(legal_line)
     return lines
 
 
@@ -322,15 +341,13 @@ def render_session_result(result: Any) -> str:
 
     error = packet.get("error")
     if packet.get("ok") is False and isinstance(error, Mapping):
+        lines.extend(_render_current_state(packet))
         retryable = "yes" if error.get("retryable") is True else "no"
         lines.append(
             f"Error {error.get('code', 'UNKNOWN')}: "
             f"{error.get('message', 'session request failed')} "
             f"(retryable: {retryable})"
         )
-        legal_line = _render_legal_actions(packet.get("legal_actions"))
-        if legal_line is not None:
-            lines.append(legal_line)
         return "\n".join(lines)
 
     if next_hand_started and not new_hand_marker_rendered:
