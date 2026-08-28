@@ -16,7 +16,7 @@ import random
 from npc_memory import NPCMemory
 from npc_profiles import generate_profiles
 from npc_strategy import LegalActions, NPCObservation, build_context, choose_action
-from state_views import _visible_hand_features
+from state_views import visible_hand_features
 
 
 PROFILE_IDS = ("profile_1", "profile_2", "profile_3", "profile_4")
@@ -48,7 +48,7 @@ class Scenario:
     legal: LegalActions
 
     def observation(self, actor):
-        hand_strength, draw_strength = _visible_hand_features(
+        hand_strength, draw_strength = visible_hand_features(
             self.hole_cards, self.community_cards
         )
         observation = NPCObservation(

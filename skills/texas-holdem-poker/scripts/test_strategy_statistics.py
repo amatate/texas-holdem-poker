@@ -4,7 +4,7 @@ import unittest
 import simulate_strategy
 from npc_strategy import NPCDecision, build_context
 from simulate_strategy import PROFILE_IDS, build_representative_scenarios, run_scenarios
-from state_views import _visible_hand_features
+from state_views import visible_hand_features
 
 
 REQUIRED_SCENARIOS = {
@@ -125,7 +125,7 @@ class TestStrategyStatistics(unittest.TestCase):
         for scenario in build_representative_scenarios():
             with self.subTest(scenario=scenario.name):
                 observation = scenario.observation("profile_1")
-                derived = _visible_hand_features(
+                derived = visible_hand_features(
                     observation.hole_cards, observation.community_cards
                 )
                 self.assertEqual(

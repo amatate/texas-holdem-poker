@@ -11,7 +11,7 @@ from npc_profiles import NPCProfile
 from npc_strategy import LegalActions, NPCObservation, action_weights, sample_raise_to
 from poker_engine import InvalidStateError, PokerEngine
 import state_views
-from state_views import _position_for_player, _visible_hand_features, npc_observation
+from state_views import _position_for_player, npc_observation, visible_hand_features
 
 
 def make_profile(**overrides):
@@ -122,7 +122,7 @@ class TestFinalFixVisibleFeatures(unittest.TestCase):
         }
 
         strengths = {
-            name: _visible_hand_features(*cards)[0]
+            name: visible_hand_features(*cards)[0]
             for name, cards in fixtures.items()
         }
 
@@ -134,19 +134,19 @@ class TestFinalFixVisibleFeatures(unittest.TestCase):
         self.assertGreaterEqual(strengths["trips"], 0.70)
 
     def test_draws_require_an_unmade_draw_with_a_future_board_card(self):
-        flush_draw = _visible_hand_features(
+        flush_draw = visible_hand_features(
             ("Ah", "9h"), ("7h", "4h", "2c", "Kd")
         )
-        river_flush_draw = _visible_hand_features(
+        river_flush_draw = visible_hand_features(
             ("Ah", "9h"), ("7h", "4h", "2c", "Kd", "3s")
         )
-        made_flush = _visible_hand_features(
+        made_flush = visible_hand_features(
             ("Ah", "9h"), ("7h", "4h", "2h")
         )
-        straight_draw = _visible_hand_features(
+        straight_draw = visible_hand_features(
             ("9h", "8s"), ("7c", "6d", "2c", "Kh")
         )
-        made_straight = _visible_hand_features(
+        made_straight = visible_hand_features(
             ("9h", "8s"), ("7c", "6d", "5c")
         )
 

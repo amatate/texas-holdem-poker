@@ -233,7 +233,7 @@ def _partial_hand_strength(hole_cards):
     return _clamp_unit(strength)
 
 
-def _visible_hand_features(hole_cards, community_cards):
+def visible_hand_features(hole_cards, community_cards):
     """Derive made-hand and live-draw features from visible cards only."""
     hole_cards = tuple(hole_cards)
     community_cards = tuple(community_cards)
@@ -381,7 +381,7 @@ def npc_observation(state, npc_name, legal_actions):
     if len(own_cards) != 2:
         raise ValueError("an NPC observation requires exactly two actor hole cards")
     community_cards = tuple(copy.deepcopy(state.get("community_cards", [])))
-    hand_strength, draw_strength = _visible_hand_features(
+    hand_strength, draw_strength = visible_hand_features(
         own_cards, community_cards
     )
     action_events = [event for event in current_events if event.get("type") == "action"]
