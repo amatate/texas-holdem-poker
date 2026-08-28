@@ -409,6 +409,7 @@ class PokerEngine:
                 player.pop("decision_traces", None)
                 continue
             player.setdefault("profile", generated_profiles[player["name"]].to_dict())
+            self._validated_npc_profile(player)
             player.setdefault("memory", {})
             memory = self._validated_npc_memory(player)
             if player["memory"]:
@@ -560,17 +561,26 @@ class PokerEngine:
         for player in players:
             for field in ("chips", "current_bet", "total_bet_in_hand"):
                 self._require_integer(player.get(field, 0), field)
+            if player.get("name") == "You":
+                hidden_fields = {
+                    "profile", "memory", "decision_traces",
+                }.intersection(player)
+                if hidden_fields:
+                    raise InvalidStateError(
+                        "human player cannot carry hidden NPC fields"
+                    )
+                continue
+            self._validated_npc_profile(player)
             decision_traces = player.get("decision_traces", [])
             if type(decision_traces) is not list:
                 raise InvalidStateError("decision_traces must be a list")
             if len(decision_traces) > 200:
                 raise InvalidStateError("decision_traces must contain at most 200 entries")
-            if player.get("name") != "You":
-                memory = self._validated_npc_memory(player)
-                if memory.last_processed_hand > state.get("hand_count", 0):
-                    raise InvalidStateError(
-                        "NPC memory cannot be ahead of the current hand"
-                    )
+            memory = self._validated_npc_memory(player)
+            if memory.last_processed_hand > state.get("hand_count", 0):
+                raise InvalidStateError(
+                    "NPC memory cannot be ahead of the current hand"
+                )
         for field in (
             "gross_payouts", "invested", "uncalled_returns", "net_results",
         ):
@@ -789,8 +799,12 @@ class PokerEngine:
 
     @staticmethod
     def _validated_npc_profile(player):
-        if player.get("name") == "You" or "profile" not in player:
+        if player.get("name") == "You":
             raise InvalidActionError(f"{player.get('name', 'player')} is not an NPC")
+        if "profile" not in player:
+            raise InvalidStateError(
+                f"{player.get('name', 'NPC')} has no NPC profile"
+            )
         try:
             profile = NPCProfile.from_dict(player["profile"])
         except (KeyError, TypeError, ValueError) as error:
@@ -968,10 +982,10 @@ class PokerEngine:
         except Exception as error:
             return self.error_result(error)
 
-        from state_views import player_view
+        from state_views import public_view
 
         try:
-            state = player_view(self.state, player_name)
+            state = public_view(self.state)
         except Exception as error:
             return self.error_result(error)
         return {"ok": True, "state": state}
