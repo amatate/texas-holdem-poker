@@ -1,8 +1,10 @@
+import math
 import unittest
 
 import simulate_strategy
-from npc_strategy import NPCDecision
+from npc_strategy import NPCDecision, build_context
 from simulate_strategy import PROFILE_IDS, build_representative_scenarios, run_scenarios
+from state_views import _visible_hand_features
 
 
 REQUIRED_SCENARIOS = {
@@ -118,6 +120,79 @@ class TestStrategyStatistics(unittest.TestCase):
             for right in vectors
         )
         self.assertGreaterEqual(max_gap, 0.08)
+
+    def test_scenarios_use_the_production_visible_card_feature_path(self):
+        for scenario in build_representative_scenarios():
+            with self.subTest(scenario=scenario.name):
+                observation = scenario.observation("profile_1")
+                derived = _visible_hand_features(
+                    observation.hole_cards, observation.community_cards
+                )
+                self.assertEqual(
+                    (observation.hand_strength, observation.draw_strength),
+                    derived,
+                )
+                self.assertEqual(
+                    build_context(observation).hand_group,
+                    scenario.expected_hand_group,
+                )
+                if scenario.expects_live_draw:
+                    self.assertGreater(observation.draw_strength, 0.0)
+
+    def test_every_profile_has_a_distinct_action_and_final_sizing_vector(self):
+        order = self.report["profile_behavior_vector_order"]
+        vectors = self.report["profile_behavior_vectors"]
+        self.assertEqual(
+            order,
+            [
+                "fold", "check", "call", "raise_small", "raise_medium",
+                "raise_large", "all_in",
+            ],
+        )
+        distances = []
+        for index, left in enumerate(PROFILE_IDS):
+            self.assertEqual(vectors[left]["decision_count"], 2_500)
+            self.assertAlmostEqual(sum(vectors[left]["vector"]), 1.0)
+            for right in PROFILE_IDS[index + 1:]:
+                distances.append(math.dist(
+                    vectors[left]["vector"], vectors[right]["vector"]
+                ))
+        minimum = min(distances)
+        self.assertAlmostEqual(
+            self.report["minimum_pairwise_profile_distance"], minimum
+        )
+        self.assertGreaterEqual(minimum, 0.025)
+
+    def test_every_profile_scenario_stratum_has_a_nondegenerate_action_mix(self):
+        for scenario_name, scenario in self.report["scenarios"].items():
+            for profile_id, profile in scenario["profiles"].items():
+                with self.subTest(scenario=scenario_name, profile=profile_id):
+                    frequencies = profile["action_frequencies"]
+                    active = [rate for rate in frequencies.values() if rate >= 0.01]
+                    self.assertGreaterEqual(len(active), 2)
+                    self.assertLessEqual(max(frequencies.values()), 0.95)
+
+    def test_facing_raise_keeps_multiple_final_sizes_and_profile_difference(self):
+        profiles = self.report["scenarios"]["facing_preflop_raise"]["profiles"]
+        non_all_in_vectors = []
+        observed_categories = set()
+        for profile in profiles.values():
+            frequencies = profile["final_sizing_frequencies"]
+            vector = tuple(frequencies[name] for name in ("small", "medium", "large"))
+            non_all_in_vectors.append(vector)
+            observed_categories.update(
+                name for name, count in profile["final_sizing_counts"].items()
+                if name != "all_in" and count > 0
+            )
+        self.assertGreaterEqual(len(observed_categories), 2)
+        self.assertGreater(
+            max(
+                math.dist(left, right)
+                for index, left in enumerate(non_all_in_vectors)
+                for right in non_all_in_vectors[index + 1:]
+            ),
+            0.05,
+        )
 
     def test_final_sizing_uses_actual_target_instead_of_sampled_bucket(self):
         scenario = next(

@@ -1,6 +1,13 @@
 import copy
 
-from poker_engine import PUBLIC_EVENT_FIELDS, legal_actions_for_state
+from poker_engine import (
+    BIG_BLIND,
+    CANONICAL_CARDS,
+    InvalidStateError,
+    PUBLIC_EVENT_FIELDS,
+    evaluate_7_card_hand,
+    legal_actions_for_state,
+)
 from npc_strategy import LegalActions, NPCObservation
 
 
@@ -84,10 +91,16 @@ def _public_events(state):
 
 def public_events_for_hand(state, hand_count):
     """Return a detached, allow-listed event slice for one completed hand."""
-    return [
-        event for event in _public_events(state)
-        if event.get("hand_count") == hand_count
-    ]
+    events = []
+    for event in state.get("event_log", []):
+        if event.get("hand_count") != hand_count:
+            continue
+        event_type = event.get("type")
+        allowed_fields = PUBLIC_EVENT_BASE_FIELDS + tuple(
+            PUBLIC_EVENT_FIELDS.get(event_type, ())
+        )
+        events.append(_project_fields(event, allowed_fields))
+    return events
 
 
 def _guarded_showdown_results(state):
@@ -191,34 +204,89 @@ def _card_rank(card):
     return _RANK_VALUES[card[:-1]]
 
 
+def _straight_window_count(ranks):
+    rank_set = set(ranks)
+    windows = [set(range(low, low + 5)) for low in range(2, 11)]
+    windows.append({14, 2, 3, 4, 5})
+    return max((len(rank_set & window) for window in windows), default=0)
+
+
+def _partial_hand_strength(hole_cards):
+    """Stable preflop/partial-board heuristic when five cards are unavailable."""
+    ranks = [_card_rank(card) for card in hole_cards]
+    if not ranks:
+        return 0.0
+    average_rank = (sum(ranks) / len(ranks) - 2) / 12
+    strength = 0.12 + 0.38 * average_rank
+    if len(ranks) == 2:
+        if ranks[0] == ranks[1]:
+            strength += 0.18 + 0.08 * ((ranks[0] - 2) / 12)
+        if hole_cards[0][-1] == hole_cards[1][-1]:
+            strength += 0.05
+        gap = abs(ranks[0] - ranks[1])
+        if gap <= 1 or {ranks[0], ranks[1]} == {14, 2}:
+            strength += 0.06
+        elif gap == 2:
+            strength += 0.03
+        if min(ranks) >= 10:
+            strength += 0.06
+    return _clamp_unit(strength)
+
+
 def _visible_hand_features(hole_cards, community_cards):
-    """Derive coarse strength/draw features from exactly the visible cards."""
-    cards = tuple(hole_cards) + tuple(community_cards)
+    """Derive made-hand and live-draw features from visible cards only."""
+    hole_cards = tuple(hole_cards)
+    community_cards = tuple(community_cards)
+    if len(hole_cards) != 2:
+        raise InvalidStateError("visible hand features require exactly two hole cards")
+    if len(community_cards) > 5:
+        raise InvalidStateError("visible hand features allow at most five board cards")
+    cards = hole_cards + community_cards
+    if any(type(card) is not str or card not in CANONICAL_CARDS for card in cards):
+        raise InvalidStateError("visible hand features received an invalid card")
+    if len(cards) != len(set(cards)):
+        raise InvalidStateError("visible hand features received duplicate cards")
+
+    if len(cards) < 5:
+        return _partial_hand_strength(hole_cards), 0.0
+
+    rank_code, tie_breakers = evaluate_7_card_hand(
+        list(hole_cards), list(community_cards)
+    )
+    category_bases = {
+        0: 0.18,
+        1: 0.40,
+        2: 0.56,
+        3: 0.70,
+        4: 0.76,
+        5: 0.82,
+        6: 0.88,
+        7: 0.94,
+        8: 0.98,
+    }
+    primary_rank = tie_breakers[0] if tie_breakers else 2
+    category_span = 0.04 if rank_code < 8 else 0.015
+    hand_strength = _clamp_unit(
+        category_bases[rank_code]
+        + category_span * ((primary_rank - 2) / 12)
+    )
+
+    # A draw is live only while at least one community card remains. A made
+    # straight/flush is not reported as a draw to the same category.
+    if len(community_cards) >= 5:
+        return hand_strength, 0.0
     ranks = [_card_rank(card) for card in cards]
     suits = [card[-1] for card in cards]
-    rank_counts = {rank: ranks.count(rank) for rank in set(ranks)}
-    pair_bonus = 0.22 if max(rank_counts.values(), default=0) >= 2 else 0.0
-    trips_bonus = 0.16 if max(rank_counts.values(), default=0) >= 3 else 0.0
-    rank_value = (sum(_card_rank(card) for card in hole_cards) / max(len(hole_cards), 1) - 2) / 12
-    suited_bonus = 0.06 if len(hole_cards) == 2 and hole_cards[0][-1] == hole_cards[1][-1] else 0.0
-    connected_bonus = (
-        0.06 if len(hole_cards) == 2 and abs(_card_rank(hole_cards[0]) - _card_rank(hole_cards[1])) <= 2
-        else 0.0
+    made_flush = max((suits.count(suit) for suit in set(suits)), default=0) >= 5
+    made_straight = _straight_window_count(ranks) >= 5
+    flush_draw = (
+        not made_flush
+        and max((suits.count(suit) for suit in set(suits)), default=0) == 4
     )
-    made_bonus = min(0.34, (len(community_cards) / 5) * (pair_bonus + trips_bonus))
-    hand_strength = _clamp_unit(0.12 + 0.52 * rank_value + pair_bonus + made_bonus + suited_bonus + connected_bonus)
-
-    suit_draw = max((suits.count(suit) for suit in set(suits)), default=0) >= 4
-    unique_ranks = sorted(set(ranks))
-    straight_draw = any(
-        len([rank for rank in unique_ranks if low <= rank <= low + 4]) >= 4
-        for low in range(2, 11)
-    ) or {14, 2, 3, 4}.issubset(set(unique_ranks))
-    draw_strength = 0.0
-    if suit_draw:
-        draw_strength += 0.55
-    if straight_draw:
-        draw_strength += 0.45
+    straight_draw = not made_straight and _straight_window_count(ranks) == 4
+    draw_strength = (0.55 if flush_draw else 0.0) + (
+        0.45 if straight_draw else 0.0
+    )
     return hand_strength, _clamp_unit(draw_strength)
 
 
@@ -228,13 +296,19 @@ def _position_for_player(state, player_name):
         index for index, player in enumerate(players)
         if not player.get("eliminated", False)
     ]
-    player_index = next(
-        index for index in live_indices if players[index].get("name") == player_name
-    )
     if not live_indices:
-        raise ValueError("cannot assign a position without a live seat")
+        raise InvalidStateError("cannot assign a position without a live seat")
+    matching_indices = [
+        index for index in live_indices
+        if players[index].get("name") == player_name
+    ]
+    if len(matching_indices) != 1:
+        raise InvalidStateError(f"{player_name} is not a live player")
+    player_index = matching_indices[0]
 
     button = state.get("dealer_button", 0)
+    if type(button) is not int:
+        raise InvalidStateError("dealer button must be an integer seat")
     if button not in live_indices:
         for offset in range(1, len(players) + 1):
             candidate = (button + offset) % len(players)
@@ -289,36 +363,40 @@ def _latest_aggressive_actor(action_events):
 def npc_observation(state, npc_name, legal_actions):
     """Build the exact privacy-safe decision input for one NPC.
 
-    The state is inspected only through the public projection plus the actor's
-    own private cards.  The returned observation never contains profiles,
+    Every value is copied through an explicit public allow-list, except the
+    actor's own cards. The returned observation never contains profiles,
     memory, decision traces, deck order, or any opponent's hole cards.
     """
-    view = npc_view(state, npc_name)
-    actor = next(player for player in view["players"] if player.get("name") == npc_name)
+    npc = _player_by_name(state, npc_name)
     public_players = tuple(
         _project_fields(player, PUBLIC_PLAYER_FIELDS)
-        for player in view["players"]
+        for player in state.get("players", [])
     )
-    current_events = tuple(public_events_for_hand(state, view.get("hand_count")))
-    own_cards = tuple(view["private"]["hole_cards"])
+    actor = next(
+        player for player in public_players if player.get("name") == npc_name
+    )
+    hand_count = state.get("hand_count")
+    current_events = tuple(public_events_for_hand(state, hand_count))
+    own_cards = tuple(copy.deepcopy(npc.get("hole_cards", [])))
     if len(own_cards) != 2:
         raise ValueError("an NPC observation requires exactly two actor hole cards")
+    community_cards = tuple(copy.deepcopy(state.get("community_cards", [])))
     hand_strength, draw_strength = _visible_hand_features(
-        own_cards, tuple(view.get("community_cards", []))
+        own_cards, community_cards
     )
     action_events = [event for event in current_events if event.get("type") == "action"]
     initiative_actor = _latest_aggressive_actor(action_events)
     return NPCObservation(
         actor=npc_name,
         hole_cards=own_cards,
-        community_cards=tuple(view.get("community_cards", [])),
-        street=view.get("round", "preflop"),
+        community_cards=community_cards,
+        street=state.get("round", "preflop"),
         position=_position_for_player(state, npc_name),
         public_players=public_players,
         public_events=current_events,
         stack=actor.get("chips", 0),
         effective_stack=_effective_stack(public_players, actor),
-        big_blind=10,
+        big_blind=BIG_BLIND,
         hand_strength=hand_strength,
         draw_strength=draw_strength,
         had_initiative=initiative_actor == npc_name,
@@ -330,7 +408,10 @@ def npc_observation(state, npc_name, legal_actions):
             to_call=legal_actions.get("to_call", 0),
             min_raise_to=legal_actions.get("min_raise_to"),
             max_raise_to=legal_actions.get("max_raise_to", 0),
-            pot_total=view.get("pot_total", 0),
+            pot_total=state.get("pot", 0) + sum(
+                player.get("current_bet", 0)
+                for player in state.get("players", [])
+            ),
         ),
     )
 
