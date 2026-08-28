@@ -10,11 +10,13 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import random
 
 from npc_memory import NPCMemory
 from npc_profiles import generate_profiles
 from npc_strategy import LegalActions, NPCObservation, build_context, choose_action
+from state_views import _visible_hand_features
 
 
 PROFILE_IDS = ("profile_1", "profile_2", "profile_3", "profile_4")
@@ -22,7 +24,12 @@ PASSIVE_ACTIONS = frozenset({"check", "call"})
 AGGRESSIVE_ACTIONS = frozenset({"raise", "all_in"})
 FINAL_SIZE_CATEGORIES = ("small", "medium", "large", "all_in")
 PREFLOP_FINAL_SIZE_BOUNDARIES = (3.0, 4.25)
+PREFLOP_RERAISE_SIZE_BOUNDARIES = (3.6, 4.75)
 POSTFLOP_FINAL_SIZE_BOUNDARIES = (0.525, 0.90)
+PROFILE_BEHAVIOR_VECTOR_ORDER = (
+    "fold", "check", "call", "raise_small", "raise_medium",
+    "raise_large", "all_in",
+)
 
 
 @dataclass(frozen=True)
@@ -30,8 +37,10 @@ class Scenario:
     name: str
     street: str
     position: str
-    hand_strength: float
-    draw_strength: float
+    hole_cards: tuple[str, str]
+    community_cards: tuple[str, ...]
+    expected_hand_group: str
+    expects_live_draw: bool
     had_initiative: bool
     prior_raise_count: int
     stack: int
@@ -39,15 +48,13 @@ class Scenario:
     legal: LegalActions
 
     def observation(self, actor):
-        board = () if self.street == "preflop" else (
-            ("2c", "7d", "Jh") if self.street == "flop" else
-            ("2c", "7d", "Jh", "Ks") if self.street == "turn" else
-            ("2c", "7d", "Jh", "Ks", "4c")
+        hand_strength, draw_strength = _visible_hand_features(
+            self.hole_cards, self.community_cards
         )
-        return NPCObservation(
+        observation = NPCObservation(
             actor=actor,
-            hole_cards=("Ah", "Qc"),
-            community_cards=board,
+            hole_cards=self.hole_cards,
+            community_cards=self.community_cards,
             street=self.street,
             position=self.position,
             public_players=(),
@@ -55,12 +62,21 @@ class Scenario:
             stack=self.stack,
             effective_stack=self.effective_stack,
             big_blind=10,
-            hand_strength=self.hand_strength,
-            draw_strength=self.draw_strength,
+            hand_strength=hand_strength,
+            draw_strength=draw_strength,
             had_initiative=self.had_initiative,
             prior_raise_count=self.prior_raise_count,
             legal=self.legal,
         )
+        actual_group = build_context(observation).hand_group
+        if actual_group != self.expected_hand_group:
+            raise AssertionError(
+                f"scenario {self.name} expected {self.expected_hand_group}, "
+                f"derived {actual_group}"
+            )
+        if self.expects_live_draw and observation.draw_strength <= 0.0:
+            raise AssertionError(f"scenario {self.name} expected a live draw")
+        return observation
 
 
 def _legal(actions, *, to_call, min_raise_to, max_raise_to, pot_total):
@@ -84,40 +100,66 @@ def build_representative_scenarios():
         min_raise_to=20, max_raise_to=500, pot_total=100,
     )
     return (
-        Scenario("early_unopened_preflop", "preflop", "utg", .46, .05,
-                 False, 0, 500, 500, preflop_open),
-        Scenario("late_unopened_preflop", "preflop", "button", .42, .05,
-                 False, 0, 500, 500, preflop_open),
         Scenario(
-            "facing_preflop_raise", "preflop", "cutoff", .55, .08,
+            "early_unopened_preflop", "preflop", "utg",
+            ("Ah", "Qc"), (), "marginal", False,
+            False, 0, 500, 500, preflop_open,
+        ),
+        Scenario(
+            "late_unopened_preflop", "preflop", "button",
+            ("8h", "7h"), (), "marginal", False,
+            False, 0, 500, 500, preflop_open,
+        ),
+        Scenario(
+            "facing_preflop_raise", "preflop", "cutoff",
+            ("Kh", "Qh"), (), "marginal", False,
             False, 1, 500, 500,
             _legal(("fold", "call", "raise", "all_in"), to_call=30,
                    min_raise_to=90, max_raise_to=500, pot_total=75),
         ),
-        Scenario("strong_postflop", "flop", "middle", .82, .08,
-                 False, 0, 500, 500, free_postflop),
-        Scenario("marginal_made_hand", "turn", "cutoff", .52, .10,
-                 False, 0, 500, 500, free_postflop),
-        Scenario("weak_with_initiative", "flop", "button", .24, .05,
-                 True, 0, 500, 500, free_postflop),
-        Scenario("weak_without_initiative", "flop", "big_blind", .24, .05,
-                 False, 0, 500, 500, free_postflop),
-        Scenario("live_draw", "turn", "cutoff", .32, .65,
-                 False, 0, 500, 500, free_postflop),
         Scenario(
-            "shallow_stack", "flop", "small_blind", .48, .22,
+            "strong_postflop", "flop", "middle",
+            ("Ah", "Ad"), ("Ac", "7d", "2s"), "strong", False,
+            False, 0, 500, 500, free_postflop,
+        ),
+        Scenario(
+            "marginal_made_hand", "turn", "cutoff",
+            ("Kh", "7c"), ("Kd", "8s", "2h", "4c"), "marginal", False,
+            False, 0, 500, 500, free_postflop,
+        ),
+        Scenario(
+            "weak_with_initiative", "flop", "button",
+            ("9h", "6c"), ("2c", "7d", "Jh"), "weak", False,
+            True, 0, 500, 500, free_postflop,
+        ),
+        Scenario(
+            "weak_without_initiative", "flop", "big_blind",
+            ("5h", "3c"), ("2c", "7d", "Jh"), "weak", False,
+            False, 0, 500, 500, free_postflop,
+        ),
+        Scenario(
+            "live_draw", "turn", "cutoff",
+            ("9h", "8h"), ("2c", "7h", "Jh", "3d"), "weak", True,
+            False, 0, 500, 500, free_postflop,
+        ),
+        Scenario(
+            "shallow_stack", "flop", "small_blind",
+            ("Qh", "7c"), ("Qd", "8s", "2h"), "marginal", False,
             False, 0, 80, 80,
             _legal(("fold", "call", "raise", "all_in"), to_call=20,
                    min_raise_to=60, max_raise_to=80, pot_total=80),
         ),
         Scenario(
-            "facing_small_bet", "flop", "button", .48, .18,
+            "facing_small_bet", "flop", "button",
+            ("Jh", "8c"), ("Jd", "6s", "2h"), "marginal", False,
             False, 0, 400, 400,
             _legal(("fold", "call", "raise", "all_in"), to_call=15,
                    min_raise_to=50, max_raise_to=400, pot_total=120),
         ),
         Scenario(
-            "facing_large_bet", "river", "middle", .48, 0.0,
+            "facing_large_bet", "river", "middle",
+            ("Kh", "7c"), ("Kd", "8s", "2h", "4c", "3s"),
+            "marginal", False,
             False, 0, 400, 400,
             _legal(("fold", "call", "raise", "all_in"), to_call=100,
                    min_raise_to=300, max_raise_to=400, pot_total=100),
@@ -168,8 +210,14 @@ def final_sizing_category(decision, observation):
     if observation.street == "preflop":
         if observation.big_blind <= 0:
             raise ValueError("preflop final sizing requires a positive big blind")
-        ratio = raise_increment / observation.big_blind
-        boundaries = PREFLOP_FINAL_SIZE_BOUNDARIES
+        if observation.prior_raise_count:
+            if call_target <= 0:
+                raise ValueError("preflop reraise sizing requires a call target")
+            ratio = decision.amount / call_target
+            boundaries = PREFLOP_RERAISE_SIZE_BOUNDARIES
+        else:
+            ratio = decision.amount / observation.big_blind
+            boundaries = PREFLOP_FINAL_SIZE_BOUNDARIES
     else:
         if observation.legal.pot_total <= 0:
             raise ValueError("postflop final sizing requires a positive pot")
@@ -212,6 +260,10 @@ def run_scenarios(decisions=10_000, seed=20260827):
         profile_id: Counter({name: 0 for name in FINAL_SIZE_CATEGORIES})
         for profile_id in PROFILE_IDS
     }
+    profile_behaviors = {
+        profile_id: Counter({name: 0 for name in PROFILE_BEHAVIOR_VECTOR_ORDER})
+        for profile_id in PROFILE_IDS
+    }
     profile_totals = Counter()
     overlap_actions = {group: Counter() for group in ("strong", "marginal", "weak")}
     overlap_totals = Counter()
@@ -251,6 +303,11 @@ def run_scenarios(decisions=10_000, seed=20260827):
                 profile_final_sizings[profile_id][final_size] += 1
                 if scenario.street != "preflop":
                     strength_final_sizings[hand_group][final_size] += 1
+            behavior_label = (
+                f"raise_{final_size}" if decision.action == "raise"
+                else decision.action
+            )
+            profile_behaviors[profile_id][behavior_label] += 1
 
             if scenario.street != "preflop":
                 overlap_actions[hand_group][decision.action] += 1
@@ -300,6 +357,7 @@ def run_scenarios(decisions=10_000, seed=20260827):
 
     frequency_vectors = {}
     profile_final_sizing = {}
+    profile_behavior_vectors = {}
     for profile_id in PROFILE_IDS:
         total = profile_totals[profile_id]
         counts = profile_actions[profile_id]
@@ -316,6 +374,24 @@ def run_scenarios(decisions=10_000, seed=20260827):
                 profile_final_sizings[profile_id], final_sizing_total
             ),
         }
+        profile_behavior_vectors[profile_id] = {
+            "decision_count": total,
+            "vector": [
+                profile_behaviors[profile_id][label] / total
+                for label in PROFILE_BEHAVIOR_VECTOR_ORDER
+            ],
+        }
+
+    pairwise_profile_distances = {}
+    for index, left in enumerate(PROFILE_IDS):
+        for right in PROFILE_IDS[index + 1:]:
+            pairwise_profile_distances[f"{left}|{right}"] = math.dist(
+                profile_behavior_vectors[left]["vector"],
+                profile_behavior_vectors[right]["vector"],
+            )
+    closest_profile_pair, minimum_pairwise_profile_distance = min(
+        pairwise_profile_distances.items(), key=lambda item: item[1]
+    )
 
     strong_total = sum(strong_actions.values())
     draw_total = sum(draw_actions.values())
@@ -331,9 +407,14 @@ def run_scenarios(decisions=10_000, seed=20260827):
         "final_sizing_rules": {
             "all_in": {"category": "all_in"},
             "preflop": {
-                "measure": "final_raise_increment_big_blinds",
+                "measure": "final_open_raise_to_big_blinds",
                 "small_upper_exclusive": PREFLOP_FINAL_SIZE_BOUNDARIES[0],
                 "medium_upper_exclusive": PREFLOP_FINAL_SIZE_BOUNDARIES[1],
+            },
+            "preflop_reraise": {
+                "measure": "final_raise_to_current_highest_multiple",
+                "small_upper_exclusive": PREFLOP_RERAISE_SIZE_BOUNDARIES[0],
+                "medium_upper_exclusive": PREFLOP_RERAISE_SIZE_BOUNDARIES[1],
             },
             "postflop": {
                 "measure": "final_raise_increment_pot_fraction",
@@ -375,6 +456,11 @@ def run_scenarios(decisions=10_000, seed=20260827):
         "frequency_vector_order": ["aggressive", "passive", "fold"],
         "frequency_vectors": frequency_vectors,
         "profile_final_sizing": profile_final_sizing,
+        "profile_behavior_vector_order": list(PROFILE_BEHAVIOR_VECTOR_ORDER),
+        "profile_behavior_vectors": profile_behavior_vectors,
+        "pairwise_profile_distances": pairwise_profile_distances,
+        "minimum_pairwise_profile_distance": minimum_pairwise_profile_distance,
+        "closest_profile_pair": closest_profile_pair.split("|"),
     }
 
 
