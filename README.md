@@ -1,185 +1,158 @@
-# Texas Hold'em Poker Skill (德州扑克博弈技能)
+# Texas Hold'em Poker Skill V2 / 德州扑克技能 V2
 
-A custom Texas Hold'em poker game and simulation skill built on the [Agent Skills specification](https://agentskills.io). It allows you to play a mathematically accurate game of Texas Hold'em with human-like AI opponents in any AI assistant terminal supporting Agent Skills (such as Claude Code, Cursor, etc.). 
+A reproducible 5-8 player Texas Hold'em tournament skill built on the [Agent Skills specification](https://agentskills.io). Rules, NPC choices, public narration, and private information have separate boundaries so actions and chip movement can be audited without exposing hidden strategy data.
 
-这是一个基于 [Agent Skills 规范](https://agentskills.io) 构建的自定义德州扑克（Texas Hold'em）对局与博弈模拟技能。它允许您在支持 Agent Skills 的 AI 终端（如 Claude Code 或 Cursor 等）中随时开启一局高数学精度、充满人性化对手的德州扑克对局。
+这是一个基于 [Agent Skills 规范](https://agentskills.io) 的 5-8 人可重放德州扑克锦标赛技能。V2 将规则、NPC 决策、公开展示和私有信息分层，使每个动作与筹码变化可核对，同时不泄露隐藏策略数据。
 
----
+## English
 
-## Table of Contents / 目录
-- [English Version](#english-version)
-  - [🌟 Features](#-features)
-  - [📁 Project Structure](#-project-structure)
-  - [🚀 Installation & Usage](#-installation--usage)
-  - [🧪 Testing](#-testing)
-  - [⚠️ Disclaimer](#-disclaimer)
-- [中文版](#中文版)
-  - [🌟 核心能力](#-核心能力)
-  - [📁 目录结构](#-目录结构)
-  - [🚀 安装与使用](#-安装与使用)
-  - [🧪 运行测试](#-运行测试)
-  - [⚠️ 免责声明](#-免责声明)
+### What changed in V2
 
----
+- `poker_engine.py` is the authoritative rules and settlement state machine: cards, betting order, legal actions, all-ins, side-pot settlement, events, and chip invariants.
+- `npc_profiles.py`, `npc_memory.py`, and `npc_strategy.py` provide persistent hidden preferences, privacy-bounded adaptation, and seeded probabilistic decisions. A single bet is not a deterministic hand-strength label.
+- `poker_session.py` is the only live-play command boundary. One user action is followed by every intervening NPC action and returned as one complete public JSON packet.
+- `state_views.py` separates public, player, NPC, and debug projections. `session_render.py` renders only allow-listed public events.
 
-## English Version
+The language model hosts the conversation and renders the public packet. It does not choose NPC moves, inspect their hidden cards/preferences, or calculate settlement.
 
-### 🌟 Features
-*   **Dynamic Table Size (5-8 Players)**: Supports varying table sizes from 5 to 8 players (including the user and 4 to 7 AI opponents). The number and names of opponents are randomized and dynamically generated for each game.
-*   **Adaptive AI Personas (Internal thought only)**: Opponents are assigned strategies (loose-aggressive, tight-aggressive, tight-passive, or loose-passive) and personalities (polite, analytical, talkative, cheerful, quiet) behind the scenes, adapting and shifting gears based on game context.
-*   **Side Pot & Math Accuracy**: A robust 7-card evaluator determines hand rankings (from High Card to Straight Flush) and handles split pots and complex side-pot calculations for multiple all-in situations.
-*   **Strict Game Rules Enforcement**:
-    *   *Confidentiality*: Opponents' hole cards are strictly confidential and never leaked before the showdown.
-    *   *Silence during Play*: AI players remain silent with no spoken dialogue during active betting rounds to avoid hints or spoilers. Dialogue is only triggered after the hand is finished (Showdown).
-*   **State Persistence**: Game states are auto-saved to `game_state.json`, allowing games to be paused and resumed seamlessly.
+### Install and requirements
 
-### 📁 Project Structure
-```text
-.
-├── skills/
-│   └── texas-holdem-poker/
-│       ├── SKILL.md             # Main skill instructions defining AI simulation and rendering flows
-│       └── scripts/             # Python tools and rules engine
-│           ├── poker_engine.py  # Core rules engine, card evaluator, pot manager, and CLI interface
-│           └── test_poker.py    # Test suite verifying hand evaluations, split pots, and side pots
-├── game_state.json      # Active hand configuration and state storage (auto-saved)
-└── README.md            # Project description document
-```
+The runtime uses Python 3 standard libraries only.
 
-### 🚀 Installation & Usage
-
-#### 1. Install Skill
-This skill conforms to the Agent Skills specification. You can install it into your AI Agent workspace using the `skills` CLI:
 ```bash
-npx skills add Alexzjt/texas-holdem-poker
+npx skills add amatate/texas-holdem-poker
 ```
-This automatically pulls the `skills/texas-holdem-poker/` directory (containing `SKILL.md` and `scripts/` subdirectory) into your Agent's config folder.
 
-#### 2. Requirements
-The backend engine is built with Python 3 standard libraries and has **no third-party dependencies**. Simply ensure Python 3 is installed.
+Or copy `skills/texas-holdem-poker` into a compatible Agent Skills directory.
 
-#### 3. Playing with AI Agent
-In any AI assistant terminal supporting Agent Skills, simply start the game using natural language:
-> *"Play poker with 6 players."*
+### Session CLI
 
-The AI Assistant will automatically:
-1. Select random AI opponent names (e.g., Alex, Jamie, Taylor) and assign them underlying personas/strategies.
-2. Initialize the game state via `poker_engine.py`.
-3. Simulate AI actions and update state.
-4. Render the table UI with Unicode card representations (`[A♠]`, `[10♥]`) and prompt you for input (Check / Call / Fold / Raise).
+Use a dedicated state file for each table:
 
-#### 4. Running CLI Engine
-You can also interact directly with the CLI engine in your terminal:
-*   **Initialize a game**:
-    ```bash
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py init --players "You,Alex,Jamie,Taylor,Morgan"
-    ```
-*   **Submit a player action**:
-    ```bash
-    # Alex Calls
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py action --player "Alex" --type call
-    # Raise to 50
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py action --player "You" --type raise --amount 50
-    # Taylor Folds
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py action --player "Taylor" --type fold
-    ```
-*   **Start next hand**:
-    ```bash
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py next_hand
-    ```
-*   **Print current JSON state**:
-    ```bash
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py show
-    ```
-
-### 🧪 Testing
-Run the unit tests to verify the rules engine and pot calculations:
 ```bash
-PYTHONPATH=skills/texas-holdem-poker/scripts python3 skills/texas-holdem-poker/scripts/test_poker.py
+export POKER_STATE_FILE=/absolute/path/poker-session.json
+
+python3 skills/texas-holdem-poker/scripts/poker_session.py init \
+  --players "You,Alice,Bob,Casey,Robin,Morgan" --seed 20260827
+
+python3 skills/texas-holdem-poker/scripts/poker_session.py act \
+  --input "raise 100" --cursor 12
+
+python3 skills/texas-holdem-poker/scripts/poker_session.py show --cursor 18
+python3 skills/texas-holdem-poker/scripts/poker_session.py resume --cursor 18
+
+python3 skills/texas-holdem-poker/scripts/poker_session.py configure \
+  --auto-next-hand false --continue-after-fold true \
+  --show-stacks-after-hand true --cursor 18
 ```
 
-### ⚠️ Disclaimer
-*   **For Simulation Only**: This skill is intended solely for simulation and strategic practice. No real money or currency is supported or involved. **Strictly prohibited for any gambling activities.**
-*   **No Investment Representation**: AI strategies do not represent financial or investment advice.
+`raise 100` means **raise to 100** for the current street. `all in` is a dedicated action. Each command emits one authoritative JSON object to stdout; retain the returned `cursor` and render every `actions_since_cursor` event once in order. `show` is read-only. `resume` is the explicit, bounded recovery/spectator command.
 
----
+The three preferences default to true: automatically deal the next hand, continue public play after the user folds, and show the archived stacks at every hand end.
 
-## 中文版
+For a fixed code revision, the same seed, player list, preference changes, and human action script reproduce the same public actions, boards, showdown, payouts, and stacks. Keep the state file for interruption recovery; do not edit it manually.
 
-### 🌟 核心能力
-*   **动态桌规模与随机玩家 (5-8人)**：支持 5 到 8 人（包括玩家 "You" 以及 4 到 7 名 AI 玩家）的弹性桌规模。每次开局，AI 对手的数量、名字均会从名字池中随机动态生成。
-*   **动态策略与性格模拟 (仅限后台思考)**：AI 对手会在后台分配游戏策略（如：松激进、紧激进、紧被动、松被动等）和性格（礼貌、理性、话唠、友好、安静等），并在对局中根据筹码量、位置与局势动态切换打法（"Change Gears"）。
-*   **高精度边池与规则判定**：底层采用 Python 7张牌评估算法，自动判断手牌大小级别（从高牌到同花顺）以及复杂的平分底池（Split Pot）和多重 All-in 场景下的边池（Side Pot）计算。
-*   **严格的游戏规范机制**：
-    *   *底牌保密*：其他玩家的底牌在摊牌（Showdown）前对您严格保密，绝无信息泄露。
-    *   *静默对局*：在手牌进行中（Preflop 到 River），AI 对手均保持绝对静默，无对话，防止暗示与剧透；仅在摊牌或手牌结束后才触发趣味互动。
-*   **断点存盘与状态持久化**：自动保存游戏状态于 `game_state.json`，支持随时中断、退出并完美恢复对局。
+### Visibility and audit rules
 
-### 📁 目录结构
-```text
-.
-├── skills/
-│   └── texas-holdem-poker/
-│       ├── SKILL.md             # 技能主指令文件，定义了 AI 模拟对手、发牌与渲染 UI 的核心执行流程
-│       └── scripts/             # 自动化工具脚本
-│           ├── poker_engine.py  # 德州扑克核心逻辑引擎 (负责发牌、底池/边池计算、状态流转、筹码流转及 CLI)
-│           └── test_poker.py    # 规则与引擎逻辑单元测试 (覆盖边池、多重 All-in、加注判定等)
-├── game_state.json      # 实时游戏状态存档文件 (自动保存/读取)
-└── README.md            # 项目说明文档 (本文件)
-```
+- Before showdown, a player view includes only that player's hole cards.
+- A fold-ended hand reveals no opponent hole cards.
+- A real showdown reports returned non-folded cards, rank, gross payout, invested chips, uncalled return, and net result.
+- Every public event has an ordered ID. The completed-hand snapshot is rendered before any auto-dealt next hand.
+- Hidden NPC profiles, memory, weights, decision traces, RNG state, and deck order never enter player narration.
+- Pot awards and returns are reported exactly as emitted. The renderer does not invent main/side-pot labels or eligibility that the public event does not contain.
 
-### 🚀 安装与使用
+The legacy `poker_engine.py` CLI remains available for compatibility and explicit debugging. It is not the Skill's gameplay path.
 
-#### 1. 快速安装技能
-本技能采用通用的 Agent Skills 规范进行包管理。您可以通过 `npx skills` 一键安装此技能到您的 AI Agent 工作空间：
+### Tests and replay checks
+
+Run the complete suite:
+
 ```bash
-npx skills add Alexzjt/texas-holdem-poker
+PYTHONPATH=skills/texas-holdem-poker/scripts \
+python3 -m unittest discover -s skills/texas-holdem-poker/scripts -p 'test_*.py'
 ```
-该命令会自动将本 GitHub 仓库中的 `skills/texas-holdem-poker/` 目录（包含 `SKILL.md` 描述文件和 `scripts/` 子目录）拉取到您 AI Agent 的技能配置目录中，使其能够立即识别和执行相关的扑克博弈流程。
 
-#### 2. 本地环境准备
-本技能的规则计算引擎基于 Python 3 标准库构建，**无需安装任何第三方库**。您只需确保本地安装了 Python 3 环境即可。
+Run session replay/tournament end-to-end tests:
 
-#### 3. 日常交互使用
-当您在与支持 Agent Skills 的 AI 终端（如 Claude Code 等）对话时，您只需使用自然语言发起对局：
-> *“我想玩一局德州扑克，7个人玩。”*
-
-AI 助手将自动加载本 Skill 并完成以下动作：
-1. 从名字池中随机选择 AI 对手并在后台为他们分配好隐秘的性格和策略。
-2. 运行 `poker_engine.py` 初始化游戏。
-3. 按照发牌顺序，在后台依次模拟 AI 玩家的行动，并调用 `action` 写入状态。
-4. 轮到您的行动时，使用精美的 Unicode 卡牌字符（`[A♠]`, `[10♥]`）渲染当前桌面状态，并等待您的输入（Check / Call / Fold / Raise）。
-
-#### 4. 命令行工具运行
-您也可以脱离 AI 终端，直接在终端使用命令行操作底层扑克引擎：
-*   **初始化游戏**：
-    ```bash
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py init --players "You,Alex,Jamie,Taylor,Morgan"
-    ```
-*   **玩家行动**：
-    ```bash
-    # Alex 跟注 (Call)
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py action --player "Alex" --type call
-    # 玩家加注到 50 (Raise to 50)
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py action --player "You" --type raise --amount 50
-    # Taylor 弃牌 (Fold)
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py action --player "Taylor" --type fold
-    ```
-*   **开始下一手牌**：
-    ```bash
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py next_hand
-    ```
-*   **打印当前游戏 JSON 状态**：
-    ```bash
-    python3 skills/texas-holdem-poker/scripts/poker_engine.py show
-    ```
-
-### 🧪 运行测试
-为确保扑克规则、牌力计算及分池算法的 100% 准确性，您可以在主目录下运行单元测试：
 ```bash
-PYTHONPATH=skills/texas-holdem-poker/scripts python3 skills/texas-holdem-poker/scripts/test_poker.py
+PYTHONPATH=skills/texas-holdem-poker/scripts \
+python3 -m unittest test_session_e2e
 ```
 
-### ⚠️ 免责声明
-*   **仅供娱乐与博弈模拟**：本 Skill 及底层引擎仅用于德州扑克的技术交流与博弈模拟训练，不提供任何真实的资金结算功能，**严禁用于任何形式的真实赌博或非法活动**。
-*   **策略不代表投资建议**：AI 对手基于预设策略行动，其博弈过程与现实金融市场、投资决策无关，请理性对待模拟结果。
+Run the statistical acceptance tests and generate a raw 10,000-decision report:
+
+```bash
+PYTHONPATH=skills/texas-holdem-poker/scripts \
+python3 -m unittest test_strategy_statistics
+
+PYTHONPATH=skills/texas-holdem-poker/scripts \
+python3 skills/texas-holdem-poker/scripts/simulate_strategy.py \
+  --decisions 10000 --seed 20260827
+```
+
+Test counts are intentionally not fixed here; use full discovery so new coverage is included.
+
+## 中文
+
+### V2 架构
+
+- `poker_engine.py` 是规则与结算的权威状态机，负责发牌、行动顺序、合法动作、全押、分池结算、事件账本和筹码守恒。
+- `npc_profiles.py`、`npc_memory.py`、`npc_strategy.py` 保存每个 NPC 的隐藏偏好，在仅使用可见信息的前提下做有限适应和带种子的概率决策。单次大额下注不再等同于确定牌力。
+- `poker_session.py` 是唯一的实际对局入口。一次玩家动作及其后全部 NPC 动作会组成一个完整公开 JSON 包。
+- `state_views.py` 隔离公开、玩家、NPC 与调试视图；`session_render.py` 只渲染白名单公开事件。
+
+语言模型只负责理解玩家输入和展示公开包，不自行替 NPC 决策、不查看隐藏底牌/偏好，也不手算结算。
+
+### 安装与环境
+
+运行时只依赖 Python 3 标准库。
+
+```bash
+npx skills add amatate/texas-holdem-poker
+```
+
+也可以把 `skills/texas-holdem-poker` 复制到兼容 Agent Skills 的目录中。
+
+### 会话命令
+
+每张桌使用独立存档，并在所有命令中复用：
+
+```bash
+export POKER_STATE_FILE=/absolute/path/poker-session.json
+
+python3 skills/texas-holdem-poker/scripts/poker_session.py init \
+  --players "You,Alice,Bob,Casey,Robin,Morgan" --seed 20260827
+python3 skills/texas-holdem-poker/scripts/poker_session.py act \
+  --input "all in" --cursor 12
+python3 skills/texas-holdem-poker/scripts/poker_session.py show --cursor 18
+python3 skills/texas-holdem-poker/scripts/poker_session.py resume --cursor 18
+python3 skills/texas-holdem-poker/scripts/poker_session.py configure \
+  --auto-next-hand true --continue-after-fold true \
+  --show-stacks-after-hand true --cursor 18
+```
+
+`raise 100` 表示本街**加注到 100**，而不是再增加 100；`all in` 是独立动作。每条命令只在 stdout 输出一个权威 JSON；下一次调用必须带上最新 `cursor`，并按顺序、恰好一次展示全部 `actions_since_cursor`。`show` 只读，`resume` 仅用于显式、有限的恢复或旁观推进。
+
+三个偏好默认都是 `true`：一手结束后自动发下一手、玩家弃牌后继续展示公开过程、每手结束展示归档筹码。固定代码版本下，相同种子、玩家列表、偏好变化与玩家动作脚本可重放相同的公开过程。
+
+### 隐私与展示
+
+- 摊牌前只能看到自己的底牌；因全员弃牌而结束时不公开对手底牌。
+- 真实摊牌展示返回的未弃牌底牌、牌型、总派彩、投入、无人跟注退回和净收益。
+- 公开事件按 ID 排序；若同一个包还自动发了下一手，必须先完整展示上一手结算和每人筹码。
+- NPC 隐藏偏好、记忆、决策权重/轨迹、随机状态与牌堆顺序永不进入玩家展示。
+- 只按事件列出实际派彩与退回；公开数据没有主池/边池标签或资格时不得虚构。
+
+旧版 `poker_engine.py` 命令行仅保留给兼容和显式调试，不是 Skill 的实际对局路径。测试、E2E 和统计命令与英文部分相同。
+
+## Disclaimer / 免责声明
+
+This project is for entertainment, software testing, and poker simulation only. It has no real-money ledger, payment, wagering, or cash-out capability and must not be used to facilitate real-money gambling. Strategy output is not financial or investment advice.
+
+本项目仅用于娱乐、软件测试与扑克模拟，不提供真实货币账本、支付、下注或提现能力，不得用于协助任何真实货币赌博。策略输出不构成金融或投资建议。
+
+## Upstream and license / 上游与许可证
+
+This fork is based on [Alexzjt/texas-holdem-poker](https://github.com/Alexzjt/texas-holdem-poker). The approved V2 design did not find a clear upstream license file. A GitHub fork is suitable for this collaboration, but do not assume redistribution or commercial-use rights; confirm authorization with the upstream author before republishing, commercial use, merging upstream, or distributing derivatives.
+
+本仓库 fork 自 [Alexzjt/texas-holdem-poker](https://github.com/Alexzjt/texas-holdem-poker)。V2 已批准设计中未发现明确的上游许可证文件。GitHub fork 可用于本次协作，但不得据此推定再发布或商业使用权；在对外发布、商业使用、向上游合并或分发衍生作品前，应先向上游作者确认授权。
