@@ -6,7 +6,8 @@ import math
 
 
 MAX_RELATIVE_SHIFT = 0.15
-MEMORY_SCHEMA_VERSION = 1
+MEMORY_SCHEMA_VERSION = 2
+_LEGACY_MEMORY_SCHEMA_VERSION = 1
 _NEGLIGIBLE_ADJUSTMENT = 1e-6
 
 ADJUSTABLE_PARAMETERS = frozenset({
@@ -56,7 +57,7 @@ class OpponentStats:
     fold_to_bet_opportunities: float = 0.0
     folds_to_bet: float = 0.0
     aggressive_actions: float = 0.0
-    aggressive_amount_total: float = 0.0
+    aggressive_pressure_total: float = 0.0
     revealed_showdowns: float = 0.0
     strong_showdowns: float = 0.0
 
@@ -67,6 +68,27 @@ class OpponentStats:
     def from_dict(cls, data):
         if type(data) is not dict:
             raise MemoryValidationError("opponent stats must be a JSON object")
+        data = dict(data)
+        legacy_amount_total = data.pop("aggressive_amount_total", None)
+        if legacy_amount_total is not None:
+            legacy_amount_total = _finite_nonnegative(
+                legacy_amount_total, "opponent stat aggressive_amount_total"
+            )
+            if "aggressive_pressure_total" in data:
+                raise MemoryValidationError(
+                    "opponent stats mix legacy and normalized aggression fields"
+                )
+            aggressive_actions = _finite_nonnegative(
+                data.get("aggressive_actions", 0.0),
+                "opponent stat aggressive_actions",
+            )
+            if aggressive_actions:
+                legacy_mean = legacy_amount_total / aggressive_actions
+                data["aggressive_pressure_total"] = (
+                    legacy_mean / (legacy_mean + 100.0)
+                ) * aggressive_actions
+            else:
+                data["aggressive_pressure_total"] = 0.0
         expected = {definition.name for definition in cls.__dataclass_fields__.values()}
         unexpected = set(data) - expected
         if unexpected:
@@ -120,7 +142,12 @@ class NPCMemory:
                 f"NPC memory contains unsupported fields: {sorted(unexpected)}"
             )
         schema_version = data.get("schema_version", MEMORY_SCHEMA_VERSION)
-        if type(schema_version) is not int or schema_version != MEMORY_SCHEMA_VERSION:
+        if (
+            type(schema_version) is not int
+            or schema_version not in {
+                _LEGACY_MEMORY_SCHEMA_VERSION, MEMORY_SCHEMA_VERSION,
+            }
+        ):
             raise MemoryValidationError("NPC memory schema version is unsupported")
         raw_players = data.get("players", {})
         if type(raw_players) is not dict:
@@ -147,7 +174,7 @@ class NPCMemory:
             players=players,
             adjustments=adjustments,
             last_processed_hand=last_processed_hand,
-            schema_version=schema_version,
+            schema_version=MEMORY_SCHEMA_VERSION,
         )
 
 
@@ -275,8 +302,8 @@ def _derive_adjustments(players, previous):
     )
     folds = sum(stats.folds_to_bet for stats in players.values())
     aggressive_actions = sum(stats.aggressive_actions for stats in players.values())
-    aggressive_amount_total = sum(
-        stats.aggressive_amount_total for stats in players.values()
+    aggressive_pressure_total = sum(
+        stats.aggressive_pressure_total for stats in players.values()
     )
     revealed_showdowns = sum(
         stats.revealed_showdowns for stats in players.values()
@@ -299,11 +326,11 @@ def _derive_adjustments(players, previous):
         weak_pressure_signals.append(fold_signal)
         adjustments["postflop_initiative"] = fold_signal * .50
     if aggressive_actions:
-        # Convert mean chips added into a saturating 0..1 intensity before
-        # smoothing it by the decaying number of observations. A single huge
-        # amount can approach, but never exceed, the bounded signal ceiling.
-        mean_amount = aggressive_amount_total / aggressive_actions
-        observed_intensity = mean_amount / (mean_amount + 100.0)
+        # Each observation is already a scale-free pot-pressure ratio. Convert
+        # its mean into a bounded intensity before applying the decayed sample
+        # weight and neutral prior.
+        mean_pressure = aggressive_pressure_total / aggressive_actions
+        observed_intensity = mean_pressure / (mean_pressure + 1.0)
         smoothed_intensity = (
             observed_intensity * aggressive_actions + .25 * 4.0
         ) / (aggressive_actions + 4.0)
@@ -355,7 +382,12 @@ def update_memory(memory, events, observer=None):
                         stats.folds_to_bet += 1
                 if action in _AGGRESSIVE_ACTIONS:
                     stats.aggressive_actions += 1
-                    stats.aggressive_amount_total += event["amount_added"]
+                    pot_before_action = max(
+                        0, event["pot_total"] - event["amount_added"]
+                    )
+                    stats.aggressive_pressure_total += (
+                        event["amount_added"] / max(1, pot_before_action)
+                    )
             if action in _AGGRESSIVE_ACTIONS:
                 latest_aggressor_by_street[street] = player_name
         elif event_type == "showdown_player" and player_name != observer:
@@ -368,7 +400,22 @@ def update_memory(memory, events, observer=None):
     return result
 
 
-def effective_parameter(base, key, memory, adaptation_rate):
+def adjustments_for_opponent(memory, opponent_name=None):
+    """Return decayed adjustments for one relevant opponent or table fallback."""
+    typed_memory = NPCMemory.from_dict(memory)
+    if opponent_name is None:
+        return dict(typed_memory.adjustments)
+    if type(opponent_name) is not str or not opponent_name:
+        raise MemoryValidationError("opponent name must be a non-empty string")
+    stats = typed_memory.players.get(opponent_name)
+    if stats is None:
+        return {}
+    return _derive_adjustments({opponent_name: stats}, {})
+
+
+def effective_parameter(
+    base, key, memory, adaptation_rate, *, opponent_name=None
+):
     """Apply one bounded memory shift without mutating the base profile."""
     if key not in ADJUSTABLE_PARAMETERS:
         raise MemoryValidationError(f"unsupported NPC parameter: {key}")
@@ -380,8 +427,8 @@ def effective_parameter(base, key, memory, adaptation_rate):
         or not 0 <= adaptation_rate <= 1
     ):
         raise MemoryValidationError("adaptation_rate must be normalized")
-    typed_memory = NPCMemory.from_dict(memory)
-    requested = typed_memory.adjustments.get(key, 0.0) * adaptation_rate
+    adjustments = adjustments_for_opponent(memory, opponent_name)
+    requested = adjustments.get(key, 0.0) * adaptation_rate
     limit = abs(base) * MAX_RELATIVE_SHIFT
     bounded_shift = max(-limit, min(limit, requested))
     return max(0.0, min(1.0, base + bounded_shift))

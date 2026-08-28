@@ -189,6 +189,9 @@ _ACTION_ORDER = ("fold", "check", "call", "raise", "all_in")
 _POSTFLOP_SIZE_BUCKETS = (0.35, 0.70, 1.10)
 _PREFLOP_SIZE_MULTIPLES = (2.5, 3.5, 5.0)
 _PREFLOP_RERAISE_POT_MULTIPLES = (0.60, 0.90, 1.20)
+_PUBLIC_AGGRESSIVE_ACTIONS = frozenset({
+    "raise", "all_in_raise", "all_in_raise_short",
+})
 
 
 @dataclass(frozen=True)
@@ -215,12 +218,36 @@ def _ordered_legal_actions(observation):
     return tuple(action for action in _ACTION_ORDER if action in legal)
 
 
+def _relevant_opponent(observation):
+    """Select the current street's latest pressurer, then nearest public actor."""
+    current_actions = [
+        event for event in observation.public_events
+        if event.get("type") == "action"
+        and event.get("street") == observation.street
+        and event.get("player") != observation.actor
+    ]
+    for event in reversed(current_actions):
+        if event.get("action") in _PUBLIC_AGGRESSIVE_ACTIONS:
+            return event.get("player")
+    if current_actions:
+        return current_actions[-1].get("player")
+    live_opponents = [
+        player.get("name") for player in observation.public_players
+        if player.get("name") != observation.actor
+        and not player.get("folded", False)
+        and not player.get("eliminated", False)
+    ]
+    return live_opponents[0] if len(live_opponents) == 1 else None
+
+
 def action_weights(observation, profile, memory):
     """Return mixed-strategy weights for exactly the engine-legal actions."""
     typed_memory = NPCMemory.from_dict(memory)
+    relevant_opponent = _relevant_opponent(observation)
     effective = {
         key: effective_parameter(
-            getattr(profile, key), key, typed_memory, profile.adaptation_rate
+            getattr(profile, key), key, typed_memory, profile.adaptation_rate,
+            opponent_name=relevant_opponent,
         )
         for key in (
             "preflop_initiative",
@@ -250,11 +277,11 @@ def action_weights(observation, profile, memory):
             if aggressive:
                 weights[aggressive] += effective["preflop_reraise"] * (
                     0.15 + 0.85 * context.hand_strength
-                )
+                ) * (0.75 + 0.50 * effective["pressure_resistance"])
             if passive:
                 weights[passive] += effective["preflop_calling"] * (
                     0.20 + 0.80 * context.hand_strength
-                )
+                ) * (0.75 + 0.50 * effective["pressure_resistance"])
         else:
             position_bonus = (
                 context.position_score * effective["position_sensitivity"] * 0.55
@@ -383,6 +410,7 @@ def choose_action(observation, profile, memory, rng):
         "volatility",
         memory,
         profile.adaptation_rate,
+        opponent_name=_relevant_opponent(observation),
     )
     noisy = {
         action: weight * rng.uniform(

@@ -204,6 +204,28 @@ class TestFinalFixPreflopSizing(unittest.TestCase):
 
 
 class TestFinalFixOpponentAdaptation(unittest.TestCase):
+    def test_legacy_absolute_amount_memory_migrates_to_normalized_pressure(self):
+        legacy = {
+            "schema_version": 1,
+            "players": {
+                "You": {
+                    "aggressive_actions": 2.0,
+                    "aggressive_amount_total": 200.0,
+                },
+            },
+            "adjustments": {},
+            "last_processed_hand": 3,
+        }
+
+        restored = NPCMemory.from_dict(legacy)
+        payload = restored.to_dict()
+
+        self.assertEqual(payload["schema_version"], 2)
+        self.assertAlmostEqual(
+            restored.players["You"].aggressive_pressure_total, 1.0
+        )
+        self.assertNotIn("aggressive_amount_total", payload["players"]["You"])
+
     def test_equal_pot_ratio_pressure_is_scale_independent(self):
         small = update_memory(
             NPCMemory(), [action_event(1, "You", 10, 40)], observer="Alice"
