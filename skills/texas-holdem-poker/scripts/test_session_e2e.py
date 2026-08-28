@@ -1,10 +1,13 @@
+import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("poker_session.py")
@@ -19,6 +22,20 @@ TOURNAMENT_NAMES = (
     "Drew",
     "Evan",
 )
+
+
+class TournamentReplayError(AssertionError):
+    """A tournament failure with a retained replay artifact."""
+
+    def __init__(self, *, seed, hand, cursor, state_path, cause):
+        self.seed = seed
+        self.hand = hand
+        self.cursor = cursor
+        self.state_path = str(state_path)
+        super().__init__(
+            f"tournament driver failed ({type(cause).__name__}); "
+            f"seed={seed}, hand={hand}, cursor={cursor}, path={state_path}"
+        )
 
 
 def deterministic_human_action(packet):
@@ -105,6 +122,76 @@ def run_autonomous_tournament(*, state_path, player_count, seed):
     }
 
 
+def _tournament_replay_position(state_path):
+    if not state_path.exists():
+        return 0, 0
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return 0, 0
+    hand = state.get("hand_count", 0)
+    if type(hand) is not int or hand < 0:
+        hand = 0
+    event_ids = [
+        event.get("event_id")
+        for event in state.get("event_log", [])
+        if isinstance(event, dict) and type(event.get("event_id")) is int
+    ]
+    return hand, max(event_ids, default=0)
+
+
+def _retain_tournament_artifact(source_directory, state_path, artifact_root):
+    root = (
+        Path(artifact_root)
+        if artifact_root is not None
+        else Path(tempfile.gettempdir()) / "poker-session-failures"
+    )
+    root.mkdir(parents=True, exist_ok=True)
+    retained_directory = Path(
+        tempfile.mkdtemp(prefix="tournament-failure-", dir=root)
+    )
+    shutil.copytree(source_directory, retained_directory, dirs_exist_ok=True)
+    retained_state = retained_directory / state_path.name
+    return retained_state if retained_state.exists() else retained_directory
+
+
+def run_tournament_smoke(*, player_count, seed, artifact_root=None):
+    """Clean successful scratch state and retain every failed driver state."""
+    with tempfile.TemporaryDirectory(prefix="poker-session-smoke-") as directory:
+        source_directory = Path(directory)
+        state_path = source_directory / f"tournament-{player_count}.json"
+        try:
+            result = run_autonomous_tournament(
+                state_path=state_path,
+                player_count=player_count,
+                seed=seed,
+            )
+            acceptance_failures = list(result["invariant_failures"])
+            if result["action_count"] >= 100_000:
+                acceptance_failures.append("action limit reached")
+            if result["final_chip_total"] != player_count * 1000:
+                acceptance_failures.append("final chip total mismatch")
+            if result["remaining_players"] != 1:
+                acceptance_failures.append("tournament did not finish with one survivor")
+            if acceptance_failures:
+                raise AssertionError("; ".join(acceptance_failures))
+            return result
+        except Exception as error:
+            hand, cursor = _tournament_replay_position(state_path)
+            retained_path = _retain_tournament_artifact(
+                source_directory,
+                state_path,
+                artifact_root,
+            )
+            raise TournamentReplayError(
+                seed=seed,
+                hand=hand,
+                cursor=cursor,
+                state_path=retained_path,
+                cause=error,
+            ) from error
+
+
 class SessionCLITestCase(unittest.TestCase):
     def run_cli(self, state_file, *args, script=SCRIPT):
         env = {**os.environ, "POKER_STATE_FILE": str(state_file)}
@@ -129,6 +216,20 @@ class SessionCLITestCase(unittest.TestCase):
 
 
 class TestSessionCLI(SessionCLITestCase):
+    def test_top_level_and_subcommand_help_keep_stdout_as_one_json_packet(self):
+        """Catches argparse help printing prose to stdout and exiting outside the JSON contract."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "unused.json"
+            for args in (("--help",), ("act", "--help")):
+                with self.subTest(args=args):
+                    completed = self.run_cli(state_file, *args)
+                    packet = self.parse_single_json(completed)
+                    self.assertEqual(completed.returncode, 0)
+                    self.assertFalse(packet["ok"])
+                    self.assertEqual(packet["error"]["code"], "CLI_HELP")
+                    self.assertFalse(packet["error"]["retryable"])
+                    self.assertIn("usage:", completed.stderr.lower())
+
     def test_init_emits_one_player_safe_packet_after_running_npcs(self):
         """Catches session init omitting JSON, leaking private state, or stopping on an NPC."""
         with tempfile.TemporaryDirectory() as directory:
@@ -339,6 +440,32 @@ class TestSessionCLI(SessionCLITestCase):
             self.assertEqual(packet["public_state"], {})
             self.assertNotIn("Traceback", completed.stderr)
 
+    def test_invalid_saved_state_does_not_echo_internal_field_values(self):
+        """Catches load validation reflecting raw state values into CLI stdout or stderr."""
+        from poker_engine import PokerEngine
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "game.json"
+            engine = PokerEngine(state_file=state_file)
+            engine.init_game(["You", "Alice"], rng_seed=146)
+            raw_state = json.loads(state_file.read_text(encoding="utf-8"))
+            secret = "PRIVATE_TOKEN_/Users/operator/poker-state.json"
+            raw_state["deck"][0] = secret
+            state_file.write_text(json.dumps(raw_state), encoding="utf-8")
+            before = state_file.read_bytes()
+
+            completed = self.run_cli(state_file, "show", "--cursor", "0")
+
+            packet = self.parse_single_json(completed)
+            self.assertEqual(completed.returncode, 1)
+            self.assertEqual(packet["error"]["code"], "INVALID_STATE")
+            self.assertEqual(packet["cursor"], 0)
+            self.assertEqual(packet["actions_since_cursor"], [])
+            self.assertEqual(packet["public_state"], {})
+            self.assertNotIn(secret, completed.stdout + completed.stderr)
+            self.assertNotIn("/Users/operator", completed.stdout + completed.stderr)
+            self.assertEqual(state_file.read_bytes(), before)
+
     def test_same_seed_players_and_action_script_replay_byte_identically(self):
         """Catches random game identity perturbing cards, NPC choices, and output bytes."""
         def replay_snapshot(raw_state):
@@ -479,31 +606,141 @@ class TestEngineIdentityCompatibility(SessionCLITestCase):
             self.assertIn("public", json.loads(legacy_show.stdout))
 
 
+class TestSessionErrorPrivacy(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.state_file = Path(self.temporary_directory.name) / "game.json"
+
+    def make_session(self):
+        from poker_engine import PokerEngine
+        from poker_session import PokerSession
+
+        engine = PokerEngine(state_file=self.state_file)
+        engine.init_game(
+            ["You", "Alice"],
+            rng_seed=147,
+            dealer_button=0,
+            deterministic_game_identity=True,
+        )
+        self.assertEqual(engine.get_current_player_name(), "You")
+        return engine, PokerSession(engine, viewer="You")
+
+    def test_action_save_failure_is_sanitized_and_preserves_cursor_events_and_state(self):
+        """Catches persistence paths/tokens escaping through try_action error messages."""
+        engine, session = self.make_session()
+        before_state = copy.deepcopy(engine.state)
+        before_file = self.state_file.read_bytes()
+        secret = "SAVE_TOKEN_/Users/operator/private-game.json"
+
+        with patch.object(
+            engine,
+            "save_state_atomic",
+            side_effect=OSError(secret),
+        ):
+            result = session.act("call", cursor=0)
+
+        payload = json.dumps(result.to_dict(), sort_keys=True)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error["code"], "PERSISTENCE_ERROR")
+        self.assertFalse(result.error["retryable"])
+        self.assertNotIn(secret, payload)
+        self.assertNotIn("/Users/operator", payload)
+        self.assertEqual(result.cursor, 0)
+        self.assertEqual(result.actions_since_cursor, ())
+        self.assertEqual(engine.state, before_state)
+        self.assertEqual(self.state_file.read_bytes(), before_file)
+
+    def test_configure_sanitizes_persistence_and_unknown_exceptions(self):
+        """Catches configure reflecting persistence or internal exception details."""
+        engine, session = self.make_session()
+        before_state = copy.deepcopy(engine.state)
+        before_file = self.state_file.read_bytes()
+        cases = (
+            (
+                OSError("PERSIST_TOKEN_/Users/operator/preferences.json"),
+                "PERSISTENCE_ERROR",
+            ),
+            (RuntimeError("INTERNAL_TOKEN_hidden_field"), "INTERNAL_ERROR"),
+        )
+
+        for error, expected_code in cases:
+            with self.subTest(expected_code=expected_code):
+                with patch.object(
+                    engine,
+                    "set_session_preferences",
+                    side_effect=error,
+                ):
+                    result = session.configure({"auto_next_hand": False}, cursor=0)
+
+                payload = json.dumps(result.to_dict(), sort_keys=True)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error["code"], expected_code)
+                self.assertFalse(result.error["retryable"])
+                self.assertNotIn("TOKEN", payload)
+                self.assertNotIn("/Users/operator", payload)
+                self.assertEqual(result.cursor, 0)
+                self.assertEqual(result.actions_since_cursor, ())
+                self.assertEqual(engine.state, before_state)
+                self.assertEqual(self.state_file.read_bytes(), before_file)
+
+
 class TestTournamentSmoke(unittest.TestCase):
+    def test_success_cleans_scratch_but_driver_failure_retains_replayable_state(self):
+        """Catches temporary cleanup deleting the only state for a loop exception."""
+        success = run_tournament_smoke(player_count=5, seed=505)
+        self.assertFalse(Path(success["state_path"]).exists())
+
+        with tempfile.TemporaryDirectory() as artifact_directory:
+            artifact_root = Path(artifact_directory)
+            module = sys.modules[__name__]
+            with patch.object(
+                module,
+                "deterministic_human_action",
+                side_effect=RuntimeError("driver loop exploded"),
+            ):
+                try:
+                    with self.assertRaises(TournamentReplayError) as captured:
+                        run_tournament_smoke(
+                            player_count=6,
+                            seed=506,
+                            artifact_root=artifact_root,
+                        )
+                except RuntimeError as error:
+                    self.fail(f"driver exception escaped without replay context: {error}")
+
+            error = captured.exception
+            replay_path = Path(error.state_path)
+            self.assertTrue(replay_path.exists())
+            self.assertTrue(replay_path.is_file())
+            self.assertEqual(replay_path.parent.parent, artifact_root)
+            context = str(error)
+            for fragment in ("seed=506", "hand=", "cursor=", "path="):
+                self.assertIn(fragment, context)
+            retained_state = json.loads(replay_path.read_text(encoding="utf-8"))
+            self.assertEqual(retained_state["rng_seed"], 506)
+
     def test_seeded_five_to_eight_player_tournaments_finish_without_stall_or_chip_loss(self):
         """Catches session stalls, spectator dead ends, chip loss, or multiple survivors."""
-        with tempfile.TemporaryDirectory() as directory:
-            for player_count in range(5, 9):
-                seed = 500 + player_count
-                state_path = Path(directory) / f"tournament-{player_count}.json"
-                with self.subTest(player_count=player_count, seed=seed):
-                    result = run_autonomous_tournament(
-                        state_path=state_path,
-                        player_count=player_count,
-                        seed=seed,
-                    )
-                    failure_context = (
-                        f"seed={seed}, hand={result['hand_count']}, "
-                        f"cursor={result['cursor']}, path={result['state_path']}"
-                    )
-                    self.assertLess(result["action_count"], 100_000, failure_context)
-                    self.assertEqual(
-                        result["final_chip_total"],
-                        player_count * 1000,
-                        failure_context,
-                    )
-                    self.assertEqual(result["remaining_players"], 1, failure_context)
-                    self.assertEqual(result["invariant_failures"], [], failure_context)
+        for player_count in range(5, 9):
+            seed = 500 + player_count
+            with self.subTest(player_count=player_count, seed=seed):
+                result = run_tournament_smoke(
+                    player_count=player_count,
+                    seed=seed,
+                )
+                failure_context = (
+                    f"seed={seed}, hand={result['hand_count']}, "
+                    f"cursor={result['cursor']}, path={result['state_path']}"
+                )
+                self.assertLess(result["action_count"], 100_000, failure_context)
+                self.assertEqual(
+                    result["final_chip_total"],
+                    player_count * 1000,
+                    failure_context,
+                )
+                self.assertEqual(result["remaining_players"], 1, failure_context)
+                self.assertEqual(result["invariant_failures"], [], failure_context)
 
 
 if __name__ == "__main__":

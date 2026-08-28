@@ -28,12 +28,75 @@ class SessionCursorError(ValueError):
     code = "INVALID_CURSOR"
 
 
+PLAYER_SAFE_ENGINE_MESSAGES = {
+    "INVALID_STATE": "poker session state is invalid",
+    "PERSISTENCE_ERROR": "poker session state could not be persisted",
+    "INTERNAL_ERROR": "poker session request failed safely",
+}
+
+
+def _sanitize_engine_failure(
+    code: Any,
+    message: Any,
+    *,
+    allow_user_message: bool = False,
+) -> tuple[str, str]:
+    """Keep only explicitly user-derived text at the player-visible boundary."""
+    normalized_code = str(code)
+    if allow_user_message and normalized_code == "INVALID_ACTION":
+        return normalized_code, str(message)
+    if normalized_code not in PLAYER_SAFE_ENGINE_MESSAGES:
+        normalized_code = "INTERNAL_ERROR"
+    return normalized_code, PLAYER_SAFE_ENGINE_MESSAGES[normalized_code]
+
+
 class CLIUsageError(ValueError):
     """A retryable command-line shape error that still needs a JSON response."""
 
 
+class SessionHelpRequested(ValueError):
+    """A successful help request whose prose belongs on stderr."""
+
+    def __init__(self, help_text: str) -> None:
+        super().__init__("command help was written to stderr")
+        self.help_text = help_text
+
+
+class SessionHelpAction(argparse.Action):
+    """Raise instead of letting argparse print prose to stdout and exit."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: Any = argparse.SUPPRESS,
+        help: str | None = None,
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            nargs=0,
+            default=default,
+            required=False,
+            help=help,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        raise SessionHelpRequested(parser.format_help())
+
+
 class SessionArgumentParser(argparse.ArgumentParser):
     """Keep argparse diagnostics while preventing its non-JSON early exit."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+        self.add_argument(
+            "-h",
+            "--help",
+            action=SessionHelpAction,
+            help="show command help as a structured response",
+        )
 
     def error(self, message: str) -> None:
         raise CLIUsageError(message)
@@ -306,11 +369,19 @@ class PokerSession:
         )
         if not accepted.get("ok"):
             engine_error = accepted.get("error") or {}
+            code, message = _sanitize_engine_failure(
+                engine_error.get("code", "INTERNAL_ERROR"),
+                engine_error.get("message", "poker action was rejected"),
+                allow_user_message=True,
+            )
             return self._failure_result(
                 cursor=cursor,
-                code=str(engine_error.get("code", "ENGINE_ERROR")),
-                message=str(engine_error.get("message", "poker action was rejected")),
-                retryable=bool(accepted.get("retryable", False)),
+                code=code,
+                message=message,
+                retryable=(
+                    code == "INVALID_ACTION"
+                    and bool(accepted.get("retryable", False))
+                ),
             )
         if (
             human_action.action == "fold"
@@ -333,13 +404,20 @@ class PokerSession:
         try:
             self.engine.set_session_preferences(updates)
         except Exception as error:
-            code = getattr(error, "error_code", "INTERNAL_ERROR")
-            if code == "INVALID_ACTION":
+            raw_code = (
+                "PERSISTENCE_ERROR"
+                if isinstance(error, OSError)
+                else getattr(error, "error_code", "INTERNAL_ERROR")
+            )
+            if raw_code == "INVALID_ACTION":
                 code = "INVALID_PREFERENCE"
+                message = str(error)
+            else:
+                code, message = _sanitize_engine_failure(raw_code, error)
             return self._failure_result(
                 cursor=cursor,
                 code=code,
-                message=str(error),
+                message=message,
                 retryable=code == "INVALID_PREFERENCE",
             )
         return self.build_result(cursor)
@@ -596,6 +674,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         args = build_parser().parse_args(argv)
+    except SessionHelpRequested as help_request:
+        result = _empty_failure(
+            "CLI_HELP", str(help_request), retryable=False
+        )
+        _write_packet(result)
+        print(help_request.help_text, file=sys.stderr, end="")
+        return 0
     except CLIUsageError as error:
         result = _empty_failure(
             "CLI_USAGE", str(error), retryable=True
@@ -665,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     except InvalidStateError as error:
         result = _empty_failure(
             "INVALID_STATE",
-            str(error),
+            PLAYER_SAFE_ENGINE_MESSAGES["INVALID_STATE"],
             retryable=False,
             cursor=getattr(args, "cursor", 0),
         )
