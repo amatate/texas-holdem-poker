@@ -39,6 +39,8 @@ hand_finished, tournament_finished, next_hand_started, cursor, error
 
 Pass the latest returned `cursor` to the next command and normally replace the saved cursor with every response's cursor, including failures. Render all `actions_since_cursor` events in listed order, once each. Event IDs are the audit order; do not reorder, collapse, or reconstruct them from the current table.
 
+Cursor values, event IDs, state-file paths, and command syntax are internal session bookkeeping. Routine user-facing progress updates and game narration omit them and present only the submitted action plus player-visible game information. Explain bookkeeping fields only when the user explicitly asks about the protocol or debugging.
+
 `INVALID_CURSOR` is the sole exception: its packet echoes the rejected input value, which is not a valid recovery cursor. Keep the last known valid cursor and run read-only `show` with it. If no valid cursor is known, run read-only `show --cursor 0` to rebuild the complete public audit, then retain that successful response's cursor. Never retry a mutating command merely to recover a cursor.
 
 If `ok` is false, render returned events once, then the player-safe current snapshot, then `error.code`, `error.message`, and retryability. Legal actions appear only when returned. Do not automatically repeat a mutating command. Invalid/rejected user input neither advances NPCs nor changes the accepted action history.
